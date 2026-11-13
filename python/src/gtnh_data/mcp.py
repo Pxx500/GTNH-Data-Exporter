@@ -11,9 +11,15 @@ from mcp.shared.exceptions import MCPError
 
 from .dataset import Dataset, DatasetError, TRACE_DEFAULTS, TRACE_LIMITS, _json
 from .registry import SnapshotRegistry
+from .presentation import DETAILS, present
 
 GUIDE_URI = 'gtnh-data://guide/query-workflows'
 GUIDANCE = (
+    'Replies default to detail=summary. Use detail=standard for supporting facts and '
+    'detail=diagnostic for captured provenance and source facts. Presentation omissions are '
+    'reported once per response. Repeated large metadata uses response-local $metadata_ref '
+    'entries in metadata. Grouped tables retain columns, rows, common fields and original indices. '
+    'Detail changes presentation only, independently of trace view and search bounds. '
     f'Read {GUIDE_URI} once for tool choices and examples. Resolve names with find_resources '
     'and a small limit, then retain exact snapshot IDs. Use lookups for declarations, '
     'trace_processes for dependency paths, plan_to_bases for complete AND-input plans, '
@@ -28,7 +34,7 @@ GUIDANCE = (
     'Trace defaults to view=compact: complete selected recipes and declared choices with '
     'explicit counts for omitted matching variants. Use view=full for expanded candidates. '
     'Opt in to view=concise to omit resource material facts and provenance while retaining '
-    'complete recipes and uncertainty. Use get_resource in the same snapshot for those details. '
+    'complete recipes and uncertainty. Use get_resource with detail=diagnostic in the same snapshot for those details. '
     'Expected yield is not guaranteed stock. Data appears once in structuredContent.'
 )
 
@@ -128,12 +134,15 @@ def create_server(dataset: Dataset | SnapshotRegistry) -> Server:
         operations = {name: (description, _schema(
             {**schema['properties'], 'snapshot_id': {**STRING, 'description': 'Exact snapshot_id from list_snapshots. Keep the same ID for every query, profile and trace job in this workflow'}},
             (*schema['required'], 'snapshot_id')))
-            for name, (description, schema) in OPERATIONS.items()}
+            for name, (description, schema) in operations.items()}
         operations.update({
             'list_snapshots': ('List registered captures, names, pack information, dates and immutable snapshot IDs. Choose one before resolving resources', _schema()),
             'register_snapshot': ('Add an owned copy of an imported SQLite snapshot and its compatible prepared flow index. The path is on the server computer. Existing IDs cannot be overwritten. Profiles are not copied. Import raw dumps with the CLI first. Registration may take longer than a query',
                 _schema({'database_path': STRING, 'name': STRING}, ('database_path', 'name'))),
         })
+    operations = {name: (description, _schema(
+        {**schema['properties'], 'detail': {'enum': list(DETAILS), 'default': 'summary'}}, schema['required']))
+        for name, (description, schema) in operations.items()}
 
     async def list_resources(context, params):
         return types.ListResourcesResult(resources=[types.Resource(uri=GUIDE_URI,
@@ -165,10 +174,14 @@ def create_server(dataset: Dataset | SnapshotRegistry) -> Server:
         if params.name in ('trace_processes', 'start_trace_search'):
             arguments.setdefault('view', 'compact')
         try:
+            detail = arguments.pop('detail', 'summary')
+            if detail not in DETAILS:
+                raise DatasetError('detail must be summary, standard or diagnostic')
             selected = dataset
             if registry is not None and params.name not in ('list_snapshots', 'register_snapshot'):
                 selected = await anyio.to_thread.run_sync(registry.get, arguments.pop('snapshot_id', None))
             result = await anyio.to_thread.run_sync(partial(getattr(selected, params.name), **arguments))
+            result = present(params.name, result, detail)
         except (DatasetError, TypeError) as error:
             return types.CallToolResult(is_error=True, content=[types.TextContent(type="text", text=_json({"error": str(error)}))])
         if isinstance(selected, Dataset):

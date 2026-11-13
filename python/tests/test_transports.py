@@ -17,6 +17,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from gtnh_data import Dataset, DatasetError
 from gtnh_data.http import create_app
 from gtnh_data.cli import main
+from .mcp_response import call_diagnostic
 from .artifacts import choice, process, resource, slot, snapshot
 
 def network_semantics(result):
@@ -68,12 +69,12 @@ class TransportTests(unittest.TestCase):
                         for field, default in [('max_depth', 64), ('max_processes', 5000), ('max_paths', 20), ('max_extra_steps', 64)]:
                             self.assertEqual(properties[field]['default'], default)
                         request = dict(arguments, path_selection='material') if operation == 'start_trace_search' else arguments
-                        answer = await session.call_tool(operation, request)
+                        answer = await call_diagnostic(session, operation, request)
                         self.assertFalse(answer.is_error, answer.content)
                         if operation == 'start_trace_search':
-                            await session.call_tool('close_trace_search', {'job_id': answer.structured_content['job_id']})
+                            await call_diagnostic(session, 'close_trace_search', {'job_id': answer.structured_content['job_id']})
                         for field in ('max_depth', 'max_extra_steps'):
-                            self.assertTrue((await session.call_tool(operation, dict(request, **{field: 129}))).is_error)
+                            self.assertTrue((await call_diagnostic(session, operation, dict(request, **{field: 129}))).is_error)
                     self.assertEqual(schemas['start_trace_search']['properties']['time_budget_seconds']['default'], 60)
                     self.assertEqual(schemas['start_trace_search']['properties']['budget_multiplier']['default'], 1)
         asyncio.run(exercise())
@@ -164,32 +165,32 @@ class TransportTests(unittest.TestCase):
     def test_official_mcp_trace_jobs_share_domain_results_and_process_local_handles(self):
         async def exercise():
             parameters = StdioServerParameters(command=sys.executable,
-                args=['-m', 'gtnh_data', 'mcp', '--database', str(self.database)])
+                args=['-m', 'gtnh_data', 'mcp', '--database', str(self.database)], env=dict(os.environ))
             async with stdio_client(parameters) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream, read_timeout_seconds=15) as session:
                     await session.initialize()
                     tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                     self.assertEqual(tools['start_trace_search'].input_schema['properties']['path_selection']['enum'], ['material'])
-                    started = await session.call_tool('start_trace_search', {'start_id': 'a', 'target_id': 'b'})
+                    started = await call_diagnostic(session, 'start_trace_search', {'start_id': 'a', 'target_id': 'b'})
                     self.assertFalse(started.is_error, started.content)
                     job = started.structured_content
                     deadline = time.monotonic() + 5
                     while job['status'] == 'running' and time.monotonic() < deadline:
                         await asyncio.sleep(.01)
-                        polled = await session.call_tool('get_trace_search', {'job_id': job['job_id']})
+                        polled = await call_diagnostic(session, 'get_trace_search', {'job_id': job['job_id']})
                         self.assertFalse(polled.is_error, polled.content)
                         job = polled.structured_content
                     self.assertEqual(job['status'], 'finished', job)
                     expected = self.dataset.trace_processes(start_id='a', target_id='b', path_selection='material', view='compact')
                     for field in ('paths', 'resources', 'processes', 'edges', 'leaves', 'path_details', 'presentation'):
                         self.assertEqual(job['result'][field], expected[field], field)
-                    unchanged = await session.call_tool('get_trace_search', {'job_id': job['job_id'], 'after_revision': job['revision']})
+                    unchanged = await call_diagnostic(session, 'get_trace_search', {'job_id': job['job_id'], 'after_revision': job['revision']})
                     self.assertNotIn('result', unchanged.structured_content)
-                    invalid = await session.call_tool('start_trace_search', {'start_id': 'a', 'target_id': 'b', 'path_selection': 'shortest'})
+                    invalid = await call_diagnostic(session, 'start_trace_search', {'start_id': 'a', 'target_id': 'b', 'path_selection': 'shortest'})
                     self.assertTrue(invalid.is_error)
-                    closed = await session.call_tool('close_trace_search', {'job_id': job['job_id']})
+                    closed = await call_diagnostic(session, 'close_trace_search', {'job_id': job['job_id']})
                     self.assertEqual(closed.structured_content['status'], 'closed')
-                    invalid = await session.call_tool('continue_trace_search', {'job_id': job['job_id']})
+                    invalid = await call_diagnostic(session, 'continue_trace_search', {'job_id': job['job_id']})
                     self.assertTrue(invalid.is_error)
         asyncio.run(exercise())
 
@@ -309,26 +310,26 @@ class TransportTests(unittest.TestCase):
                     for name, maximum in [('max_depth',20), ('max_processes',1000), ('max_variants',512), ('max_resources',2000), ('timeout_seconds',30)]:
                         self.assertEqual(tools['audit_energy'].input_schema['properties'][name]['maximum'], maximum)
                     for operation, arguments in operations:
-                        answer = await session.call_tool(operation, arguments)
+                        answer = await call_diagnostic(session, operation, arguments)
                         self.assertFalse(answer.is_error, answer.content)
                         self.assertEqual(network_semantics(answer.structured_content), network_semantics(expected[operation]))
                         self.assertEqual(len(answer.content), 1)
                         self.assertLess(len(answer.content[0].text), 256)
                         self.assertNotIn('executions', answer.content[0].text)
                     statistics_arguments = dict(max_records=30, max_findings=5, max_signature_buckets=20, timeout_seconds=5)
-                    statistics = await session.call_tool('analyze_statistics', statistics_arguments)
+                    statistics = await call_diagnostic(session, 'analyze_statistics', statistics_arguments)
                     self.assertFalse(statistics.is_error, statistics.content)
                     self.assertEqual(network_semantics(statistics.structured_content), network_semantics(self.dataset.analyze_statistics(**statistics_arguments)))
-                    acquisition = await session.call_tool('inspect_acquisition', {'resource_id':'a', 'max_depth':2, 'max_processes':10, 'max_variants':10, 'max_resources':20})
+                    acquisition = await call_diagnostic(session, 'inspect_acquisition', {'resource_id':'a', 'max_depth':2, 'max_processes':10, 'max_variants':10, 'max_resources':20})
                     self.assertFalse(acquisition.is_error, acquisition.content)
                     self.assertEqual(acquisition.structured_content, self.dataset.inspect_acquisition('a', max_depth=2, max_processes=10, max_variants=10, max_resources=20))
                     for name, maximum in [('max_records',2000000), ('max_findings',500), ('max_signature_buckets',200000), ('timeout_seconds',60)]:
                         self.assertEqual(tools['analyze_statistics'].input_schema['properties'][name]['maximum'], maximum)
-                    answer = await session.call_tool('save_boundary_profile', {'profile_id':'mcp-profile', 'name':'Explicit user basics', 'base_resource_ids':['a'], 'expected_revision':0})
+                    answer = await call_diagnostic(session, 'save_boundary_profile', {'profile_id':'mcp-profile', 'name':'Explicit user basics', 'base_resource_ids':['a'], 'expected_revision':0})
                     self.assertFalse(answer.is_error)
                     self.assertEqual(answer.structured_content, self.dataset.get_boundary_profile('mcp-profile'))
                     revision = answer.structured_content['item']['revision']
-                    deleted = await session.call_tool('delete_boundary_profile', {'profile_id':'mcp-profile', 'expected_revision':revision})
+                    deleted = await call_diagnostic(session, 'delete_boundary_profile', {'profile_id':'mcp-profile', 'expected_revision':revision})
                     self.assertFalse(deleted.is_error)
                     self.assertEqual(deleted.structured_content, {'snapshot_id':self.dataset.snapshot_id, 'item':None})
         asyncio.run(exercise())
@@ -427,11 +428,11 @@ class TransportTests(unittest.TestCase):
                     self.assertEqual(option['default'], 'matched')
                     for arguments in ({'input_id': 'feed'},
                                       {'input_id': 'feed', 'input_mode': 'declared', 'output_id': 'product', 'limit': 1}):
-                        result = await session.call_tool('find_processes', arguments)
+                        result = await call_diagnostic(session, 'find_processes', arguments)
                         self.assertFalse(result.is_error, result.content)
                         self.assertEqual(result.structured_content, dataset.find_processes(**arguments))
                     for arguments in ({'input_mode': 'declared'}, {'input_id': 'feed', 'input_mode': 'unknown'}):
-                        result = await session.call_tool('find_processes', arguments)
+                        result = await call_diagnostic(session, 'find_processes', arguments)
                         self.assertTrue(result.is_error, result.content)
         asyncio.run(exercise())
 
@@ -479,11 +480,11 @@ class TransportTests(unittest.TestCase):
                     self.assertEqual(option['default'], 'allow')
                     for policy in ('allow', 'direct_targets_only'):
                         arguments = {'start_id': 'a', 'target_id': 'b', 'terminal_artifact_policy': policy}
-                        answer = await session.call_tool('trace_processes', arguments)
+                        answer = await call_diagnostic(session, 'trace_processes', arguments)
                         self.assertFalse(answer.is_error, answer.content)
                         self.assertEqual(answer.structured_content['search']['terminal_artifacts']['policy'], policy)
                         self.assertEqual(network_semantics(answer.structured_content), network_semantics(self.dataset.trace_processes(**arguments, view='compact')))
-                    invalid = await session.call_tool('trace_processes', {'start_id': 'a', 'target_id': 'b', 'terminal_artifact_policy': 'unknown'})
+                    invalid = await call_diagnostic(session, 'trace_processes', {'start_id': 'a', 'target_id': 'b', 'terminal_artifact_policy': 'unknown'})
                     self.assertTrue(invalid.is_error, invalid.content)
         asyncio.run(exercise())
 
@@ -528,12 +529,12 @@ class TransportTests(unittest.TestCase):
                     tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                     self.assertIn('excluded_group_ids', tools['trace_processes'].input_schema['properties'])
                     arguments = {'start_id': 'a', 'target_id': 'b', 'excluded_group_ids': ['ore:middle']}
-                    answer = await session.call_tool('trace_processes', arguments)
+                    answer = await call_diagnostic(session, 'trace_processes', arguments)
                     self.assertFalse(answer.is_error, answer.content)
                     self.assertEqual(network_semantics(answer.structured_content),
                                      network_semantics(dataset.trace_processes(**arguments, view='compact')))
                     for groups in (['missing'], [''], 'ore:middle'):
-                        invalid = await session.call_tool('trace_processes', dict(arguments, excluded_group_ids=groups))
+                        invalid = await call_diagnostic(session, 'trace_processes', dict(arguments, excluded_group_ids=groups))
                         self.assertTrue(invalid.is_error, invalid.content)
         asyncio.run(exercise())
 
@@ -562,14 +563,14 @@ class TransportTests(unittest.TestCase):
                     self.assertTrue(tools['flow_index_status'].annotations.read_only_hint)
                     self.assertFalse(tools['rebuild_flow_index'].annotations.read_only_hint)
                     self.assertFalse(tools['rebuild_flow_index'].annotations.destructive_hint)
-                    rebuilt = await session.call_tool('rebuild_flow_index', {})
+                    rebuilt = await call_diagnostic(session, 'rebuild_flow_index', {})
                     self.assertFalse(rebuilt.is_error, rebuilt.content)
                     self.assertEqual(rebuilt.structured_content['snapshot_id'], self.dataset.snapshot_id)
-                    status = await session.call_tool('flow_index_status', {})
+                    status = await call_diagnostic(session, 'flow_index_status', {})
                     self.assertFalse(status.is_error, status.content)
                     self.assertEqual(status.structured_content, self.dataset.flow_index_status())
                     arguments = {'start_id': 'a', 'target_id': 'b', 'path_selection': 'material'}
-                    answer = await session.call_tool('trace_processes', arguments)
+                    answer = await call_diagnostic(session, 'trace_processes', arguments)
                     self.assertFalse(answer.is_error, answer.content)
                     self.assertEqual(network_semantics(answer.structured_content), network_semantics(self.dataset.trace_processes(**arguments, view='compact')))
         asyncio.run(exercise())
@@ -621,24 +622,24 @@ class TransportTests(unittest.TestCase):
                     tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                     self.assertEqual(tools['trace_processes'].input_schema['properties']['view'],
                                      {'enum': ['compact', 'full', 'concise'], 'default': 'compact'})
-                    compact = await session.call_tool('trace_processes', arguments)
+                    compact = await call_diagnostic(session, 'trace_processes', arguments)
                     self.assertFalse(compact.is_error, compact.content)
                     self.assertEqual(compact.structured_content['presentation']['view'], 'compact')
                     for key in ('processes', 'paths', 'route', 'branch_coverage', 'cycles', 'limit_reasons'):
                         self.assertEqual(compact.structured_content[key], full[key])
-                    expanded = await session.call_tool('trace_processes', dict(arguments, view='full'))
+                    expanded = await call_diagnostic(session, 'trace_processes', dict(arguments, view='full'))
                     self.assertFalse(expanded.is_error, expanded.content)
                     self.assertEqual(network_semantics(expanded.structured_content), network_semantics(full))
-                    concise = await session.call_tool('trace_processes', dict(arguments, view='concise'))
+                    concise = await call_diagnostic(session, 'trace_processes', dict(arguments, view='concise'))
                     self.assertFalse(concise.is_error, concise.content)
                     self.assertEqual(network_semantics(concise.structured_content),
                                      network_semantics(self.dataset.trace_processes(**arguments, view='concise')))
                     self.assertEqual(concise.structured_content['presentation']['resource_record_scope'],
                                      'resource_records_with_explicit_metadata_omissions')
-                    restored = await session.call_tool('get_resource', {'id': 'a'})
+                    restored = await call_diagnostic(session, 'get_resource', {'id': 'a'})
                     self.assertEqual(restored.structured_content, self.dataset.get_resource('a'))
                     self.assertIn('provenance', restored.structured_content['item'])
-                    invalid = await session.call_tool('trace_processes', dict(arguments, view='unknown'))
+                    invalid = await call_diagnostic(session, 'trace_processes', dict(arguments, view='unknown'))
                     self.assertTrue(invalid.is_error)
         asyncio.run(exercise())
 
@@ -689,10 +690,10 @@ class TransportTests(unittest.TestCase):
                     declared = {tool.name: tool for tool in (await session.list_tools()).tools}['plan_material_roles']
                     self.assertTrue(declared.annotations.read_only_hint)
                     self.assertEqual(declared.input_schema['properties']['secondary_roles']['maxItems'], 8)
-                    answer = await session.call_tool('plan_material_roles', arguments)
+                    answer = await call_diagnostic(session, 'plan_material_roles', arguments)
                     self.assertFalse(answer.is_error, answer.content)
                     self.assertEqual(answer.structured_content, expected)
-                    invalid = await session.call_tool('plan_material_roles', dict(arguments, secondary_roles=[]))
+                    invalid = await call_diagnostic(session, 'plan_material_roles', dict(arguments, secondary_roles=[]))
                     self.assertTrue(invalid.is_error)
         asyncio.run(exercise())
 
@@ -769,7 +770,7 @@ class TransportTests(unittest.TestCase):
                     for parameter, maximum in [('max_depth', 20), ('max_processes', 1000), ('max_states', 50000)]:
                         self.assertEqual(loop_schema['properties'][parameter]['maximum'], maximum)
                     self.assertTrue({"status", "find_resources", "get_resource", "find_processes", "get_process", "get_group", "find_sources", "get_source", "find_environments", "trace_processes", "plan_recycling"} <= {tool.name for tool in tools.tools})
-                    result = await session.call_tool("get_source", {"id": self.mining_source["id"]})
+                    result = await call_diagnostic(session, "get_source", {"id": self.mining_source["id"]})
                     self.assertFalse(result.is_error)
                     self.assertEqual(result.structured_content, self.dataset.get_source(self.mining_source["id"]))
                     self.assertEqual(len(result.content), 1)
@@ -777,34 +778,34 @@ class TransportTests(unittest.TestCase):
                     self.assertIn(self.dataset.snapshot_id, result.content[0].text)
                     self.assertLess(len(result.content[0].text), 256)
                     self.assertNotIn("generated_source_id", result.content[0].text)
-                    error = await session.call_tool("get_source", {"id": "missing"})
+                    error = await call_diagnostic(session, "get_source", {"id": "missing"})
                     self.assertTrue(error.is_error)
                     self.assertEqual(json.loads(error.content[0].text), {"error": "Unknown sources ID: missing"})
-                    result = await session.call_tool("find_processes", {"input_id": "a"})
+                    result = await call_diagnostic(session, "find_processes", {"input_id": "a"})
                     self.assertFalse(result.is_error)
                     self.assertEqual(result.structured_content, self.dataset.find_processes(input_id="a"))
-                    result = await session.call_tool("find_resources", {"q": "iron pltae", "limit": 8})
+                    result = await call_diagnostic(session, "find_resources", {"q": "iron pltae", "limit": 8})
                     self.assertFalse(result.is_error)
                     self.assertEqual(result.structured_content, self.dataset.find_resources(q="iron pltae", limit=8))
                     self.assertEqual([item["id"] for item in result.structured_content["items"]], ["a"])
-                    result = await session.call_tool("trace_processes", {"start_id": "a", "target_id": "b"})
+                    result = await call_diagnostic(session, "trace_processes", {"start_id": "a", "target_id": "b"})
                     self.assertEqual(result.structured_content, self.dataset.trace_processes(start_id="a", target_id="b", view='compact'))
                     for selection in ('diverse', 'shortest'):
                         selection_arguments = {'start_id': 'a', 'target_id': 'b', 'path_selection': selection}
-                        result = await session.call_tool('trace_processes', selection_arguments)
+                        result = await call_diagnostic(session, 'trace_processes', selection_arguments)
                         self.assertFalse(result.is_error)
                         self.assertEqual(result.structured_content, self.dataset.trace_processes(**selection_arguments, view='compact'))
                     arguments = {'start_id': 'a', 'target_id': 'b', 'required_resource_ids': ['a', 'middle'],
                                  'excluded_resource_ids': ['excluded'], 'max_paths': 2, 'max_extra_steps': 0}
-                    result = await session.call_tool('trace_processes', arguments)
+                    result = await call_diagnostic(session, 'trace_processes', arguments)
                     self.assertFalse(result.is_error)
                     self.assertEqual(result.structured_content, self.dataset.trace_processes(**arguments, view='compact'))
                     tier_arguments = dict(start_id='a', target_id='b', min_tier=0, max_tier=3, unknown_tier_policy='exclude')
-                    result = await session.call_tool('trace_processes', tier_arguments)
+                    result = await call_diagnostic(session, 'trace_processes', tier_arguments)
                     self.assertFalse(result.is_error)
                     self.assertEqual(result.structured_content, self.dataset.trace_processes(**tier_arguments, view='compact'))
                     recycling = dict(main_path={'resource_ids':['a','b'],'process_ids':['convert']}, byproduct_id='b', return_id='a', main_runs=2, yield_mode='expected')
-                    result = await session.call_tool('plan_recycling', recycling)
+                    result = await call_diagnostic(session, 'plan_recycling', recycling)
                     self.assertFalse(result.is_error)
                     self.assertEqual(result.structured_content, self.dataset.plan_recycling(**recycling))
                     self.assertEqual(len(result.content), 1)
@@ -813,14 +814,14 @@ class TransportTests(unittest.TestCase):
                     loop_arguments = dict(start_id='a', kind='any', chemical_kind='unsupported', yield_mode='expected',
                                           max_depth=3, max_processes=20, max_paths=4, max_states=100,
                                           min_tier=0, max_tier=3, unknown_tier_policy='include')
-                    result = await session.call_tool('find_loops', loop_arguments)
+                    result = await call_diagnostic(session, 'find_loops', loop_arguments)
                     self.assertFalse(result.is_error)
                     self.assertEqual(result.structured_content, self.dataset.find_loops(**loop_arguments))
-                    result = await session.call_tool('inspect_chemistry', {'resource_id':'a'})
+                    result = await call_diagnostic(session, 'inspect_chemistry', {'resource_id':'a'})
                     self.assertFalse(result.is_error)
                     self.assertEqual(result.structured_content, self.dataset.inspect_chemistry(resource_id='a'))
                     self.assertLess(len(result.content[0].text), 256)
-                    error = await session.call_tool("get_resource", {"id": "missing"})
+                    error = await call_diagnostic(session, "get_resource", {"id": "missing"})
                     self.assertTrue(error.is_error)
         asyncio.run(exercise())
 

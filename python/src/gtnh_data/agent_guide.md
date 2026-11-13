@@ -9,6 +9,24 @@ Read this guide once through the MCP resource
 `gtnh-data://guide/query-workflows`. Successful tools put their data once in
 `structuredContent`. The text content is a short receipt, not another result.
 
+All MCP tools accept `detail="summary"`, `"standard"` or `"diagnostic"`.
+Summary is the default and retains identities, recipe inputs, outputs and
+conditions, along with useful bounds and uncertainty. Standard adds supporting
+material and acquisition evidence. Diagnostic adds captured source and
+provenance details where available. It does not invent missing evidence.
+Metadata may use response-local references, and repeated diagnostic rows may
+appear as column tables. Detail changes MCP presentation only. Dataset, HTTP
+and CLI results are unaffected.
+
+For example, search with `find_resources(q="iron dust", limit=5)`, then inspect
+a selected ID:
+
+```json
+{"name":"get_resource","arguments":{"id":"SELECTED_ID","detail":"diagnostic"}}
+```
+
+In registry mode, include `snapshot_id` in both calls.
+
 ## Choose a snapshot
 
 With `mcp --database`, all queries use the configured capture.
@@ -47,7 +65,7 @@ survive its restart.
 |---|---|---|
 | Which capture is connected, and what is covered? | `status` | Snapshot identity, manifest, counts and named capture coverage. A large count is not pack-wide completeness |
 | Which item or fluid does the user mean? | `find_resources`, then `get_resource` if needed | Separate registry, metadata and typed-NBT identities, with acquisition hints. Names and unification preferences do not merge identities |
-| Which recipes make or use this resource? | `find_processes`, then `get_process` for selected IDs | Captured declarations, full AND input slots, OR choices, outputs, conditions and provenance. Input lookup reports unresolved matching |
+| Which recipes make or use this resource? | `find_processes`, then `get_process` for selected IDs | Captured declarations, AND input slots, OR choices, outputs and conditions. Diagnostic detail adds captured provenance. Input lookup reports unresolved matching |
 | What does a group accept? | `get_group` | Captured group membership. Exact matching still depends on the choice's mode, wildcard metadata and NBT sensitivity |
 | How can the item enter the system? | `inspect_acquisition`, `find_sources`, `get_source`, `find_environments` | Bounded structural evidence and configured sources, including generator links and dimension context. Missing evidence is not absolute unobtainability |
 | Can A contribute to B through known recipes? | `trace_processes` | Bounded consume dependency paths with complete selected recipes. A path does not supply all its side inputs or prove quantities |
@@ -84,7 +102,7 @@ Start with exact IDs resolved in this snapshot:
 Retain the returned `job_id` and call `get_trace_search`. The envelope has a
 monotonic `revision`, lifecycle `status`, `phase`, active `elapsed_seconds`,
 `progress` counters and a `result_revision`. A newly rendered `result` is the
-ordinary trace response with full selected recipes and declared cofeeds.
+trace result with selected recipes and declared cofeeds at the requested detail level.
 Pass the last accepted `revision` as `after_revision` to omit an unchanged
 result. Keep the previous board when `result` is absent. Avoid tight polling.
 Progress is measured work, not a completion percentage.
@@ -292,7 +310,7 @@ external-feed assumptions, regardless of origin evidence.
 Call `status` when the snapshot or coverage is unknown, then retain its
 `snapshot_id`. Search names with `find_resources(q=..., kind=..., limit=8)`.
 Search is tolerant of word order, prefixes and modest typos. Inspect registry,
-metadata, NBT and `acquisition_analysis` before choosing an ID. Equally named
+metadata and NBT before choosing an ID. Use standard detail for acquisition evidence. Equally named
 items can have different producers. A captured unification anchor is a useful
 preference, not proof that every gameplay operation replaces its aliases.
 
@@ -320,7 +338,7 @@ Use `get_group` only when the matching group matters, since some groups are
 large. For sources, follow `parameters.generated_source_id` directly with
 `get_source`, rather than enumerating the source catalog.
 
-New captures may retain `native_source_refs` in `get_resource` records. Catalog
+New captures may retain `native_source_refs` in diagnostic `get_resource` records. Catalog
 anchors identify an exact registered stack and its native enum symbol. Machine
 references identify a registered template whose resolver ignores NBT. These
 are source facts for investigating opaque components, not inferred functional
@@ -341,31 +359,17 @@ graph. It does not set the internal process-search cap. Read `search.limit`,
 `search_process_limit` is different from `path_process_limit`. Raising the
 included-recipe limit does not raise the server search limits.
 
-MCP traces default to `view="compact"`. This retains every selected recipe in
-full, all declared input choices and outputs, endpoints and actual path
-resources. It omits expanded matching variants from resource, edge and leaf
-lists. Read `presentation.omitted_counts`, aggregate omitted leaf evidence and
-`grouped_match_refs` before interpreting boundaries. Those references describe
-the native matching predicate and the scope of the reported candidate counts.
-A matching group is not a set of extra required inputs.
+MCP traces default to `view="compact"`, which omits expanded matching
+variants while retaining selected recipes and their inputs and outputs. Read
+`presentation.omitted_counts` and `grouped_match_refs` before interpreting
+boundaries. A matching group is not a set of extra required inputs.
 
 Use `view="full"` when expanded OR, wildcard or NBT-insensitive candidates
-matter. `get_group` retrieves literal captured members, which may differ from
-the fully expanded predicate. Full cycle references remain unchanged in compact
-results and may refer to unembedded candidate IDs. Fetch selected identities
-with `get_resource` when needed. Compact view reduces presentation, not search
-or uncertainty. Dataset, HTTP and CLI traces retain `full` as their default.
-
-Opt in to `view="concise"` for route topology and complete selected recipes
-without embedded resource `material_facts` and resource `provenance`. It keeps
-the compact graph, exact registry/metadata/typed-NBT identities, every selected
-recipe and its side inputs, coverage, source boundaries, limits and ordering.
-`presentation.resource_record_scope` and `omitted_resource_field_counts`
-identify the omitted evidence. Follow exact resource IDs with `get_resource`
-in the same snapshot for full composition and provenance. Chemistry tasks may
-prefer compact to avoid those follow-up lookups. Concise is opt-in and makes
-no token-count, model-context or CPU-time guarantee. It does not reduce search
-or uncertainty.
+matter. Use `view="concise"` for a smaller route presentation. The trace view
+controls matching candidates separately from `detail`. Neither changes search
+or removes uncertainty. Dataset, HTTP and CLI traces default to `full`.
+Fetch selected resources with `get_resource` at the detail level needed for the
+question.
 
 ## Executable request examples
 

@@ -188,6 +188,10 @@ The server uses stdio and runs independently of the GUI server. Read the
 traces, balanced plans, acquisition and statistics. Connected clients can read
 the same guide at `gtnh-data://guide/query-workflows`.
 
+MCP tools default to `detail="summary"`. Use `standard` for supporting evidence
+or `diagnostic` for captured source and provenance details. These levels change
+MCP presentation only.
+
 ### Several pack versions in one MCP
 
 Launch the MCP with a registry directory instead of `--database`:

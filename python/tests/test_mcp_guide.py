@@ -13,6 +13,7 @@ from mcp.shared.exceptions import MCPError
 from jsonschema import Draft202012Validator
 
 from gtnh_data import Dataset
+from .mcp_response import call_diagnostic
 from .artifacts import resource, snapshot
 
 
@@ -56,7 +57,7 @@ class MCPGuideTests(unittest.TestCase):
                         self.assertEqual({name for name, tool in tools.items() if not tool.annotations.read_only_hint},
                             {'save_boundary_profile', 'delete_boundary_profile', 'rebuild_flow_index',
                              'start_trace_search', 'pause_trace_search', 'continue_trace_search', 'close_trace_search'})
-                        answer = await session.call_tool('get_resource', {'id': 'a'})
+                        answer = await call_diagnostic(session, 'get_resource', {'id': 'a'})
                         self.assertEqual(answer.structured_content, dataset.get_resource('a'))
                         self.assertEqual(len(answer.content), 1)
                         self.assertLess(len(answer.content[0].text), 256)

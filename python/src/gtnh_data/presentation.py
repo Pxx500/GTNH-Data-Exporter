@@ -1,0 +1,165 @@
+"""MCP response detail without changing captured records or query semantics."""
+
+from collections import Counter
+from copy import deepcopy
+import hashlib
+import json
+
+from .dataset import DatasetError
+
+DETAILS = ('summary', 'standard', 'diagnostic')
+RESOURCE_METADATA = ('material_facts', 'item_type', 'native_source_refs', 'ore_dictionary_membership')
+SHARED_METADATA = frozenset(('material_facts', 'item_type', 'provenance', 'native_source_refs'))
+OPAQUE_FACTS = frozenset(('inputs', 'outputs', 'conditions', 'parameters', 'nbt', 'match', 'native_declaration'))
+ACQUISITION_EVIDENCE = frozenset(('evidence', 'source_ids', 'process_ids', 'unresolved_process_ids', 'group_ids'))
+BRANCH_COUNTS = frozenset(('status', 'target_process_id', 'slot_index', 'candidate_resources', 'paths', 'path_indices'))
+
+
+def _encoded(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def _table(rows):
+    """Keep every field, missing/null distinction and original row position."""
+    groups = {}
+    for index, row in enumerate(rows):
+        common = {key: row[key] for key in ('status', 'reason') if key in row}
+        columns = tuple(sorted(key for key in row if key not in common))
+        key = (_encoded(common), columns)
+        group = groups.setdefault(key, {'common': common,
+                                        'columns': list(columns), 'rows': [], 'indices': []})
+        group['rows'].append([row[column] for column in columns])
+        group['indices'].append(index)
+    for group in groups.values():
+        for index in reversed(range(len(group['columns']))):
+            first = group['rows'][0][index]
+            if all(_encoded(row[index]) == _encoded(first) for row in group['rows']):
+                group['common'][group['columns'].pop(index)] = first
+                for row in group['rows']:
+                    row.pop(index)
+    return {'record_count': len(rows), 'groups': list(groups.values())}
+
+
+def present(operation, result, detail='summary'):
+    """Build a detached MCP presentation of a completed dataset operation."""
+    if detail not in DETAILS:
+        raise DatasetError('detail must be summary, standard or diagnostic')
+    answer = deepcopy(result)
+    omissions, omitted_rows = Counter(), Counter()
+
+    def omit(row, field, path):
+        row.pop(field)
+        omissions[f'{path}.{field}'.lstrip('.')] += 1
+
+    def acquisition(value, path):
+        # Lists are supporting evidence. Keep statuses, counts and qualifications
+        for field in list(value):
+            child = value[field]
+            child_path = f'{path}.{field}'
+            if isinstance(child, list) and field in ACQUISITION_EVIDENCE:
+                value[field + '_count'] = len(child)
+                omit(value, field, path)
+            elif isinstance(child, dict):
+                acquisition(child, child_path)
+
+    def coverage(rows, path):
+        if detail != 'summary':
+            return _table(rows)
+        groups = {}
+        for row in rows:
+            key = (row['status'], row.get('reason'))
+            group = groups.setdefault(key, {'status': row['status'], 'record_count': 0, 'domains': []})
+            if 'reason' in row:
+                group['reason'] = row['reason']
+            group['record_count'] += 1
+            if row['domain'] not in group['domains']:
+                group['domains'].append(row['domain'])
+            for field in row:
+                if field not in ('status', 'reason', 'domain'):
+                    omissions[f'{path}[].{field}'] += 1
+        return {'record_count': len(rows), 'status_counts': dict(Counter(row['status'] for row in rows)),
+                'groups': list(groups.values())}
+
+    def walk(value, path=''):
+        if isinstance(value, list):
+            for row in value:
+                walk(row, path + '[]')
+            return
+        if not isinstance(value, dict):
+            return
+        is_resource = value.get('kind') in ('item', 'fluid') and 'id' in value and 'registry_name' in value
+        if is_resource and detail == 'summary':
+            for field in RESOURCE_METADATA:
+                if field in value:
+                    omit(value, field, path)
+            if isinstance(value.get('acquisition_analysis'), dict):
+                acquisition(value['acquisition_analysis'], f'{path}.acquisition_analysis'.lstrip('.'))
+        if detail != 'diagnostic' and 'provenance' in value and 'id' in value:
+            # Acquisition provenance contains interpreted qualifications, not capture metadata
+            if not path.endswith('acquisition_analysis'):
+                omit(value, 'provenance', path)
+        if path.endswith('manifest.pack') and isinstance(value.get('config_script_digests'), list):
+            inventory = value['config_script_digests']
+            value['config_script_digests'] = {'count': len(inventory),
+                'sha256': hashlib.sha256(_encoded(inventory).encode('utf-8')).hexdigest(),
+                'scope': 'captured_inventory_fingerprint'}
+            omissions[f'{path}.config_script_digests[]'.lstrip('.')] += len(inventory)
+        if path.endswith('manifest.pack') and detail != 'diagnostic' and isinstance(value.get('mods'), list):
+            mods = value['mods']
+            core = frozenset(('minecraft', 'mcp', 'FML', 'Forge', 'gregtech', 'dreamcraft', 'gtnhcore', 'GTNHCoreMod'))
+            value['mods'] = {'count': len(mods), 'core_versions': {
+                mod['id']: mod.get('version') for mod in mods if mod.get('id') in core}}
+            omissions[f'{path}.mods[]'] += len(mods)
+        for field in list(value):
+            child = value[field]
+            child_path = f'{path}.{field}'.lstrip('.')
+            if field not in OPAQUE_FACTS:
+                walk(child, child_path)
+            if field == 'coverage' and isinstance(child, list) and all(
+                    isinstance(row, dict) and 'domain' in row and 'status' in row for row in child):
+                value[field] = coverage(child, child_path)
+            elif field == 'branch_coverage' and isinstance(child, list):
+                if detail == 'summary':
+                    retained = [row for row in child if row.get('status') != 'not_discovered'
+                                or set(row) - BRANCH_COUNTS]
+                    omitted_rows[child_path] += len(child) - len(retained)
+                    value[field] = retained
+                else:
+                    value[field] = _table(child)
+
+    walk(answer)
+    _share_metadata(answer)
+    answer.setdefault('presentation', {}).update(detail=detail, omitted_fields=dict(omissions),
+                                                omitted_rows=dict(omitted_rows))
+    return answer
+
+
+def _share_metadata(answer):
+    """Reference only repeated large metadata, within this one response."""
+    occurrences = {}
+
+    def collect(value):
+        if isinstance(value, list):
+            for child in value:
+                collect(child)
+        elif isinstance(value, dict):
+            for field, child in value.items():
+                if field in SHARED_METADATA and isinstance(child, (dict, list)):
+                    encoded = _encoded(child)
+                    if len(encoded.encode('utf-8')) >= 512:
+                        occurrences.setdefault(encoded, []).append((value, field))
+                        continue
+                if field not in OPAQUE_FACTS:
+                    collect(child)
+
+    collect(answer)
+    metadata = {}
+    for encoded, locations in occurrences.items():
+        if len(locations) < 2:
+            continue
+        key = f'm{len(metadata) + 1}'
+        metadata[key] = locations[0][0][locations[0][1]]
+        for parent, field in locations:
+            parent[field] = {'$metadata_ref': key}
+    if metadata:
+        answer['metadata'] = metadata
