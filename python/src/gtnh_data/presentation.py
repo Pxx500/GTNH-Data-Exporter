@@ -7,7 +7,7 @@ import json
 
 from .dataset import DatasetError
 
-DETAILS = ('summary', 'standard', 'diagnostic')
+DETAILS = ('default', 'extended', 'diagnostic')
 RESOURCE_METADATA = ('material_facts', 'item_type', 'native_source_refs', 'ore_dictionary_membership')
 SHARED_METADATA = frozenset(('material_facts', 'item_type', 'provenance', 'native_source_refs'))
 OPAQUE_FACTS = frozenset(('inputs', 'outputs', 'conditions', 'parameters', 'nbt', 'match', 'native_declaration'))
@@ -40,10 +40,10 @@ def _table(rows):
     return {'record_count': len(rows), 'groups': list(groups.values())}
 
 
-def present(operation, result, detail='summary'):
+def present(operation, result, detail='default'):
     """Build a detached MCP presentation of a completed dataset operation."""
     if detail not in DETAILS:
-        raise DatasetError('detail must be summary, standard or diagnostic')
+        raise DatasetError('detail must be default, extended or diagnostic')
     answer = deepcopy(result)
     omissions, omitted_rows = Counter(), Counter()
 
@@ -63,7 +63,7 @@ def present(operation, result, detail='summary'):
                 acquisition(child, child_path)
 
     def coverage(rows, path):
-        if detail != 'summary':
+        if detail != 'default':
             return _table(rows)
         groups = {}
         for row in rows:
@@ -88,7 +88,7 @@ def present(operation, result, detail='summary'):
         if not isinstance(value, dict):
             return
         is_resource = value.get('kind') in ('item', 'fluid') and 'id' in value and 'registry_name' in value
-        if is_resource and detail == 'summary':
+        if is_resource and detail == 'default':
             for field in RESOURCE_METADATA:
                 if field in value:
                     omit(value, field, path)
@@ -119,7 +119,7 @@ def present(operation, result, detail='summary'):
                     isinstance(row, dict) and 'domain' in row and 'status' in row for row in child):
                 value[field] = coverage(child, child_path)
             elif field == 'branch_coverage' and isinstance(child, list):
-                if detail == 'summary':
+                if detail == 'default':
                     retained = [row for row in child if row.get('status') != 'not_discovered'
                                 or set(row) - BRANCH_COUNTS]
                     omitted_rows[child_path] += len(child) - len(retained)

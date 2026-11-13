@@ -9,11 +9,12 @@ Read this guide once through the MCP resource
 `gtnh-data://guide/query-workflows`. Successful tools put their data once in
 `structuredContent`. The text content is a short receipt, not another result.
 
-All MCP tools accept `detail="summary"`, `"standard"` or `"diagnostic"`.
-Summary is the default and retains identities, recipe inputs, outputs and
-conditions, along with useful bounds and uncertainty. Standard adds supporting
-material and acquisition evidence. Diagnostic adds captured source and
-provenance details where available. It does not invent missing evidence.
+All MCP tools accept `detail="default"`, `"extended"` or `"diagnostic"`.
+Omit `detail` for normal queries. The default retains identities, recipe inputs,
+outputs and conditions, along with useful bounds and uncertainty. Use extended
+when you need additional material and acquisition evidence. Use diagnostic to
+investigate captured source and provenance details where available. It does not
+invent missing evidence.
 Metadata may use response-local references, and repeated diagnostic rows may
 appear as column tables. Detail changes MCP presentation only. Dataset, HTTP
 and CLI results are unaffected.
@@ -310,7 +311,7 @@ external-feed assumptions, regardless of origin evidence.
 Call `status` when the snapshot or coverage is unknown, then retain its
 `snapshot_id`. Search names with `find_resources(q=..., kind=..., limit=8)`.
 Search is tolerant of word order, prefixes and modest typos. Inspect registry,
-metadata and NBT before choosing an ID. Use standard detail for acquisition evidence. Equally named
+metadata and NBT before choosing an ID. Use extended detail when you need acquisition evidence. Equally named
 items can have different producers. A captured unification anchor is a useful
 preference, not proof that every gameplay operation replaces its aliases.
 

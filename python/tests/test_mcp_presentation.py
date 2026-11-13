@@ -56,7 +56,7 @@ class McpPresentationTests(unittest.TestCase):
                                                  {'id': 'fixture', 'version': '2', 'source': 'fixture.jar'}]}}}
         baseline = deepcopy(status)
         fingerprints = []
-        for detail in ('summary', 'standard', 'diagnostic'):
+        for detail in ('default', 'extended', 'diagnostic'):
             shown = present('status', status, detail)
             pack = shown['manifest']['pack']
             fingerprint = pack['config_script_digests']
@@ -122,13 +122,13 @@ class McpPresentationTests(unittest.TestCase):
                  'limit_reasons': ['work_limit'], 'group_exclusions': {'literal_members_only': True},
                  'projection_issue': {'status': 'unsupported'}}
         baseline = deepcopy(trace)
-        for detail in ('summary', 'standard', 'diagnostic'):
+        for detail in ('default', 'extended', 'diagnostic'):
             shown = present('trace_processes', trace, detail)
             for field in ('inputs', 'outputs', 'conditions'):
                 self.assertEqual(shown['processes'][0][field], recipe[field])
             for field in ('snapshot_id', 'search', 'truncated', 'limit_reasons', 'group_exclusions', 'projection_issue'):
                 self.assertEqual(shown[field], trace[field])
-            if detail == 'summary':
+            if detail == 'default':
                 self.assertEqual(shown['branch_coverage'], [branches[0], branches[2], branches[3]])
                 self.assertEqual(shown['presentation']['omitted_rows']['branch_coverage'], 1)
                 self.assertEqual(shown['coverage']['status_counts'], {'partial': 2})
@@ -139,7 +139,7 @@ class McpPresentationTests(unittest.TestCase):
                 self.assertCountEqual(expand(shown['branch_coverage']), branches)
                 restored = expand(shown['coverage'])
                 expected = deepcopy(coverage)
-                if detail == 'standard':
+                if detail == 'extended':
                     expected[0].pop('provenance')
                 self.assertCountEqual(restored, expected)
             job = {'job_id': 'job', 'snapshot_id': 'capture', 'revision': 7,
@@ -170,8 +170,8 @@ class McpPresentationTests(unittest.TestCase):
                         tools = (await session.list_tools()).tools
                         for tool in tools:
                             self.assertEqual(tool.input_schema['properties']['detail']['enum'],
-                                             ['summary', 'standard', 'diagnostic'])
-                            self.assertEqual(tool.input_schema['properties']['detail']['default'], 'summary')
+                                             ['default', 'extended', 'diagnostic'])
+                            self.assertEqual(tool.input_schema['properties']['detail']['default'], 'default')
                         response = await session.call_tool('get_resource', {'id': 'iron'})
                         self.assertFalse(response.is_error, response.content)
                         summary = response.structured_content
@@ -179,7 +179,7 @@ class McpPresentationTests(unittest.TestCase):
                         self.assertNotIn('material_facts', summary['item'])
                         self.assertEqual(summary['item']['nbt'], row['nbt'])
                         self.assertEqual(summary['snapshot_id'], 'fixture')
-                        self.assertEqual(summary['presentation']['detail'], 'summary')
+                        self.assertEqual(summary['presentation']['detail'], 'default')
                         detailed = await session.call_tool('get_resource', {'id': 'iron', 'detail': 'diagnostic'})
                         self.assertFalse(detailed.is_error, detailed.content)
                         self.assertEqual(detailed.structured_content['item'], row)

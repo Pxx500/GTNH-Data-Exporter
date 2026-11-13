@@ -15,8 +15,9 @@ from .presentation import DETAILS, present
 
 GUIDE_URI = 'gtnh-data://guide/query-workflows'
 GUIDANCE = (
-    'Replies default to detail=summary. Use detail=standard for supporting facts and '
-    'detail=diagnostic for captured provenance and source facts. Presentation omissions are '
+    'Omit detail for normal queries. The default reply is recommended for most tasks. '
+    'Use detail=extended only when additional supporting facts are needed, or detail=diagnostic '
+    'to investigate captured provenance and source facts. Presentation omissions are '
     'reported once per response. Repeated large metadata uses response-local $metadata_ref '
     'entries in metadata. Grouped tables retain columns, rows, common fields and original indices. '
     'Detail changes presentation only, independently of trace view and search bounds. '
@@ -141,7 +142,8 @@ def create_server(dataset: Dataset | SnapshotRegistry) -> Server:
                 _schema({'database_path': STRING, 'name': STRING}, ('database_path', 'name'))),
         })
     operations = {name: (description, _schema(
-        {**schema['properties'], 'detail': {'enum': list(DETAILS), 'default': 'summary'}}, schema['required']))
+        {**schema['properties'], 'detail': {'enum': list(DETAILS), 'default': 'default',
+            'description': 'Usually omit this. default is the recommended concise reply. Request extended or diagnostic only when needed'}}, schema['required']))
         for name, (description, schema) in operations.items()}
 
     async def list_resources(context, params):
@@ -174,9 +176,9 @@ def create_server(dataset: Dataset | SnapshotRegistry) -> Server:
         if params.name in ('trace_processes', 'start_trace_search'):
             arguments.setdefault('view', 'compact')
         try:
-            detail = arguments.pop('detail', 'summary')
+            detail = arguments.pop('detail', 'default')
             if detail not in DETAILS:
-                raise DatasetError('detail must be summary, standard or diagnostic')
+                raise DatasetError('detail must be default, extended or diagnostic')
             selected = dataset
             if registry is not None and params.name not in ('list_snapshots', 'register_snapshot'):
                 selected = await anyio.to_thread.run_sync(registry.get, arguments.pop('snapshot_id', None))
