@@ -1,7 +1,14 @@
 """Read the documented diagnostic wire format for transport comparisons."""
 
+import json
+
 
 def expand_response(result):
+    result = json.loads(json.dumps(result, allow_nan=False))
+    condition_defaults = {}
+    for group in result.get('presentation', {}).get('condition_defaults', []):
+        for process_id in group['process_ids']:
+            condition_defaults[process_id] = group['values']
     metadata = result.get('metadata', {})
 
     def expand(value):
@@ -11,6 +18,11 @@ def expand_response(result):
             return value
         if set(value) == {'$metadata_ref'}:
             return expand(metadata[value['$metadata_ref']])
+        if ('id' in value and 'family' in value and isinstance(value.get('inputs'), list)
+                and isinstance(value.get('outputs'), list) and isinstance(value.get('conditions'), dict)):
+            for key, default in condition_defaults.get(value['id'], {}).items():
+                assert key not in value['conditions']
+                value['conditions'][key] = default
         if ('record_count' in value and 'groups' in value and 'status_counts' not in value
                 and all('columns' in group and 'rows' in group and 'common' in group for group in value['groups'])):
             records = []
@@ -21,10 +33,11 @@ def expand_response(result):
                     records.append((index, expand(record)))
             assert len(records) == value['record_count']
             return [record for _, record in sorted(records, key=lambda item: item[0])]
-        expanded = {key: expand(item) for key, item in value.items()}
+        opaque = ('inputs', 'outputs', 'conditions', 'parameters', 'nbt', 'match', 'native_declaration')
+        expanded = {key: item if key in opaque else expand(item) for key, item in value.items()}
         if isinstance(expanded.get('presentation'), dict):
             presentation = expanded['presentation']
-            for key in ('detail', 'omitted_fields', 'omitted_rows'):
+            for key in ('detail', 'omitted_fields', 'omitted_rows', 'condition_defaults'):
                 presentation.pop(key, None)
             if not presentation:
                 expanded.pop('presentation')

@@ -19,6 +19,14 @@ Metadata may use response-local references, and repeated diagnostic rows may
 appear as column tables. Detail changes MCP presentation only. Dataset, HTTP
 and CLI results are unaffected.
 
+MCP responses may omit captured recipe condition defaults `enabled=true`,
+`fake=false` and `hidden=false`. `presentation.condition_defaults` lists the
+omitted values and the process IDs they apply to within this response. Only
+explicitly captured values shared by all occurrences of a recipe are listed.
+Opposite values, nulls and numeric values remain explicit. Other missing fields
+remain unknown. Apply the listed values to reconstruct the captured conditions,
+including at diagnostic detail.
+
 For example, search with `find_resources(q="iron dust", limit=5)`, then inspect
 a selected ID:
 

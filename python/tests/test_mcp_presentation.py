@@ -17,6 +17,43 @@ from .mcp_response import expand_response
 
 
 class McpPresentationTests(unittest.TestCase):
+    def test_captured_condition_defaults_are_scoped_without_inventing_unknown_flags(self):
+        defaults = {'enabled': True, 'fake': False, 'hidden': False}
+        recipes = [process('normal', [], ['target'], conditions={**defaults, 'cleanroom': True}),
+                   process('exception', [], ['target'], conditions={'enabled': False, 'fake': True, 'hidden': True}),
+                   process('partial', [], ['target'], conditions={'enabled': True, 'fake': None, 'hidden': 0}),
+                   process('unknown', [], ['target'])]
+        recipes[3]['conditions'] = {}
+        original = {'snapshot_id': 'one', 'result': {'processes': recipes},
+                    'source': {'id': 'world-rule', 'conditions': defaults}}
+        baseline = deepcopy(original)
+        for detail in ('default', 'extended', 'diagnostic'):
+            shown = present('get_trace_search', original, detail)
+            records = shown['result']['processes']
+            self.assertEqual(records[0]['conditions'], {'cleanroom': True})
+            self.assertEqual(records[1]['conditions'], recipes[1]['conditions'])
+            self.assertEqual(records[2]['conditions'], {'fake': None, 'hidden': 0})
+            self.assertEqual(records[3]['conditions'], {})
+            self.assertEqual(shown['source']['conditions'], defaults)
+            self.assertEqual(shown['presentation']['condition_defaults'], [
+                {'values': defaults, 'process_ids': ['normal']},
+                {'values': {'enabled': True}, 'process_ids': ['partial']}])
+            if detail == 'diagnostic':
+                self.assertEqual(expand_response(shown), original)
+        self.assertEqual(original, baseline)
+
+        aliased = {'processes': [recipes[0], recipes[0]]}
+        shown = present('trace_processes', aliased, 'diagnostic')
+        self.assertEqual(shown['presentation']['condition_defaults'][0]['process_ids'], ['normal'])
+        self.assertEqual(expand_response(shown), aliased)
+
+        incomplete = deepcopy(recipes[0])
+        incomplete['conditions'] = {}
+        inconsistent = {'processes': [recipes[0], incomplete]}
+        shown = present('trace_processes', inconsistent, 'diagnostic')
+        self.assertNotIn('condition_defaults', shown['presentation'])
+        self.assertEqual(expand_response(shown), inconsistent)
+
     def test_diagnostic_qualifications_are_written_once_and_reconstruct_exactly(self):
         reason = 'Native machine constraints remain partially interpreted'
         coverage = [{'id': str(index), 'domain': f'family-{index}', 'status': 'partial',

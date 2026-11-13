@@ -13,6 +13,7 @@ SHARED_METADATA = frozenset(('material_facts', 'item_type', 'provenance', 'nativ
 OPAQUE_FACTS = frozenset(('inputs', 'outputs', 'conditions', 'parameters', 'nbt', 'match', 'native_declaration'))
 ACQUISITION_EVIDENCE = frozenset(('evidence', 'source_ids', 'process_ids', 'unresolved_process_ids', 'group_ids'))
 BRANCH_COUNTS = frozenset(('status', 'target_process_id', 'slot_index', 'candidate_resources', 'paths', 'path_indices'))
+CONDITION_DEFAULTS = {'enabled': True, 'fake': False, 'hidden': False}
 
 
 def _encoded(value):
@@ -131,7 +132,40 @@ def present(operation, result, detail='default'):
     _share_metadata(answer)
     answer.setdefault('presentation', {}).update(detail=detail, omitted_fields=dict(omissions),
                                                 omitted_rows=dict(omitted_rows))
+    _condition_defaults(answer)
     return answer
+
+
+def _condition_defaults(answer):
+    """Share captured defaults only when every occurrence of a recipe agrees."""
+    groups = {}
+    recipes = {}
+
+    def visit(value):
+        if isinstance(value, list):
+            for child in value:
+                visit(child)
+        elif isinstance(value, dict):
+            conditions = value.get('conditions')
+            if ('id' in value and 'family' in value and isinstance(value.get('inputs'), list)
+                    and isinstance(value.get('outputs'), list) and isinstance(conditions, dict)):
+                recipes.setdefault(value['id'], []).append(conditions)
+            for key, child in value.items():
+                if key not in OPAQUE_FACTS:
+                    visit(child)
+
+    visit(answer)
+    for process_id, occurrences in recipes.items():
+        defaults = {key: default for key, default in CONDITION_DEFAULTS.items()
+                    if all(key in conditions and conditions[key] is default for conditions in occurrences)}
+        if defaults:
+            group = groups.setdefault(tuple(defaults), {'values': defaults, 'process_ids': []})
+            group['process_ids'].append(process_id)
+            for conditions in occurrences:
+                for key in defaults:
+                    conditions.pop(key, None)
+    if groups:
+        answer['presentation']['condition_defaults'] = list(groups.values())
 
 
 def _share_metadata(answer):
