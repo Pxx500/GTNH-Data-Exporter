@@ -7,3 +7,8 @@ at `gtnh-data://guide/query-workflows`.
 See the [README](README.md#agent-interface) to launch the server and
 [FORMAT.md](FORMAT.md) for the dataset contract. Resolve example IDs against
 the connected snapshot before using them.
+
+With `mcp --registry`, call `list_snapshots` first and include the selected
+`snapshot_id` in every dataset query, including trace-job operations. Agents
+can add imported indexes through `register_snapshot` without replacing other
+captures or restarting the MCP. See the [registry setup](README.md#several-pack-versions-in-one-mcp).

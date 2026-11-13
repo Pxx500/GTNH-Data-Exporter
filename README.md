@@ -188,6 +188,32 @@ The server uses stdio and runs independently of the GUI server. Read the
 traces, balanced plans, acquisition and statistics. Connected clients can read
 the same guide at `gtnh-data://guide/query-workflows`.
 
+### Several pack versions in one MCP
+
+Launch the MCP with a registry directory instead of `--database`:
+
+```text
+-m gtnh_data mcp --registry ABSOLUTE_PATH_TO_REGISTRY
+```
+
+Agents can call `register_snapshot` with an imported `database_path` and a
+descriptive `name`, then call `list_snapshots` to choose a capture. Every query
+requires its `snapshot_id`. Different agents can use stable, daily or custom
+captures at the same time without changing each other's selection.
+
+You can also register a capture from the CLI:
+
+```powershell
+python/.venv/Scripts/python.exe -m gtnh_data register-snapshot --registry PATH_TO_REGISTRY --database PATH_TO_SNAPSHOT/index.sqlite --name "GTNH stable"
+python/.venv/Scripts/python.exe -m gtnh_data snapshots --registry PATH_TO_REGISTRY
+```
+
+Registration stores an independent copy of the index and any compatible
+prepared flow index. Allow disk space for each copy. Existing snapshot IDs
+cannot be overwritten. New registrations are visible without restarting the
+MCP. Profiles remain separate for each snapshot. The browser still opens one
+selected database through `serve --database`.
+
 ## Coverage and interpretation
 
 Capture coverage depends on the pack and exporter version. Supported recipe

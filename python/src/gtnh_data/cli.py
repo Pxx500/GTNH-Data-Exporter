@@ -15,11 +15,22 @@ def _json(value):
 
 
 def parser():
-    root = argparse.ArgumentParser(prog="gtnh-data", description="Query one canonical GTNH snapshot offline")
+    root = argparse.ArgumentParser(prog="gtnh-data", description="Query canonical GTNH snapshots offline")
     commands = root.add_subparsers(dest="command", required=True)
+    register = commands.add_parser('register-snapshot', help='Add an owned copy to a shared snapshot registry')
+    register.add_argument('--registry', type=Path, required=True)
+    register.add_argument('--database', type=Path, required=True)
+    register.add_argument('--name', required=True)
+    snapshots = commands.add_parser('snapshots', help='List a shared snapshot registry')
+    snapshots.add_argument('--registry', type=Path, required=True)
     for name in ("import", "status", "flow-index", "rebuild-flow-index", "resources", "processes", "groups", "sources", "environments", "trace", "recycle", "material-roles", "chemistry", "loops", "boundary-profiles", "save-boundary-profile", "delete-boundary-profile", "resource-groups", "scope-catalog", "plan-to-bases", "audit-energy", "statistics", "acquisition", "serve", "mcp"):
         command = commands.add_parser(name)
-        command.add_argument("--database", required=True, type=Path)
+        if name == 'mcp':
+            selection = command.add_mutually_exclusive_group(required=True)
+            selection.add_argument('--database', type=Path)
+            selection.add_argument('--registry', type=Path, help='Serve multiple snapshots with explicit per-query IDs')
+        else:
+            command.add_argument("--database", required=True, type=Path)
         if name == "import":
             command.add_argument("snapshot", type=Path)
         if name in ("recycle", "material-roles", "plan-to-bases", "audit-energy", "statistics", "save-boundary-profile"):
@@ -99,8 +110,19 @@ def parser():
 def main(argv=None):
     arguments = vars(parser().parse_args(argv))
     command = arguments.pop("command")
-    database = arguments.pop("database")
+    database = arguments.pop("database", None)
     try:
+        if command in ('register-snapshot', 'snapshots') or (command == 'mcp' and arguments.get('registry') is not None):
+            from .registry import SnapshotRegistry
+            registry = SnapshotRegistry(arguments['registry'])
+            if command == 'mcp':
+                from .mcp import run_stdio
+                asyncio.run(run_stdio(registry))
+                return 0
+            result = (registry.register_snapshot(database_path=str(database), name=arguments['name'])
+                      if command == 'register-snapshot' else registry.list_snapshots())
+            print(_json(result))
+            return 0
         if command == "import":
             result = Dataset.import_snapshot(arguments["snapshot"], database).status()
         else:

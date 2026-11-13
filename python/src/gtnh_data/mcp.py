@@ -10,6 +10,7 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
 
 from .dataset import Dataset, DatasetError, TRACE_DEFAULTS, TRACE_LIMITS, _json
+from .registry import SnapshotRegistry
 
 GUIDE_URI = 'gtnh-data://guide/query-workflows'
 GUIDANCE = (
@@ -120,7 +121,20 @@ OPERATIONS.update({
 
 
 
-def create_server(dataset: Dataset) -> Server:
+def create_server(dataset: Dataset | SnapshotRegistry) -> Server:
+    registry = dataset if isinstance(dataset, SnapshotRegistry) else None
+    operations = OPERATIONS
+    if registry is not None:
+        operations = {name: (description, _schema(
+            {**schema['properties'], 'snapshot_id': {**STRING, 'description': 'Exact snapshot_id from list_snapshots. Keep the same ID for every query, profile and trace job in this workflow'}},
+            (*schema['required'], 'snapshot_id')))
+            for name, (description, schema) in OPERATIONS.items()}
+        operations.update({
+            'list_snapshots': ('List registered captures, names, pack information, dates and immutable snapshot IDs. Choose one before resolving resources', _schema()),
+            'register_snapshot': ('Add an owned copy of an imported SQLite snapshot and its compatible prepared flow index. The path is on the server computer. Existing IDs cannot be overwritten. Profiles are not copied. Import raw dumps with the CLI first. Registration may take longer than a query',
+                _schema({'database_path': STRING, 'name': STRING}, ('database_path', 'name'))),
+        })
+
     async def list_resources(context, params):
         return types.ListResourcesResult(resources=[types.Resource(uri=GUIDE_URI,
             name='query-workflows', title='GTNH query workflows for agents', mime_type='text/markdown',
@@ -130,36 +144,52 @@ def create_server(dataset: Dataset) -> Server:
         if str(params.uri) != GUIDE_URI:
             raise MCPError(types.INVALID_PARAMS, 'Unknown guide resource URI')
         guide = files('gtnh_data').joinpath('agent_guide.md').read_text(encoding='utf-8')
+        if registry is not None:
+            guide = ('Registry mode: call list_snapshots, select one exact snapshot_id, and include it '
+                     'in every dataset query and trace-job operation below. Resource and process IDs '
+                     'are local to that snapshot. No operation changes a global active snapshot.\n\n' + guide)
         return types.ReadResourceResult(contents=[types.TextResourceContents(uri=params.uri,
             mime_type='text/markdown', text=guide)])
 
     async def list_tools(context, params):
         return types.ListToolsResult(tools=[
             types.Tool(name=name, description=description, input_schema=schema,
-                       annotations=types.ToolAnnotations(read_only_hint=name not in ('save_boundary_profile', 'delete_boundary_profile', 'rebuild_flow_index', 'start_trace_search', 'pause_trace_search', 'continue_trace_search', 'close_trace_search'), destructive_hint=name == 'delete_boundary_profile', open_world_hint=False))
-            for name, (description, schema) in OPERATIONS.items()
+                       annotations=types.ToolAnnotations(read_only_hint=name not in ('register_snapshot', 'save_boundary_profile', 'delete_boundary_profile', 'rebuild_flow_index', 'start_trace_search', 'pause_trace_search', 'continue_trace_search', 'close_trace_search'), destructive_hint=name == 'delete_boundary_profile', open_world_hint=False))
+            for name, (description, schema) in operations.items()
         ])
 
     async def call_tool(context, params):
-        if params.name not in OPERATIONS:
+        if params.name not in operations:
             return types.CallToolResult(is_error=True, content=[types.TextContent(type="text", text="Unknown dataset operation")])
         arguments = dict(params.arguments or {})
         if params.name in ('trace_processes', 'start_trace_search'):
             arguments.setdefault('view', 'compact')
         try:
-            result = await anyio.to_thread.run_sync(partial(getattr(dataset, params.name), **arguments))
+            selected = dataset
+            if registry is not None and params.name not in ('list_snapshots', 'register_snapshot'):
+                selected = await anyio.to_thread.run_sync(registry.get, arguments.pop('snapshot_id', None))
+            result = await anyio.to_thread.run_sync(partial(getattr(selected, params.name), **arguments))
         except (DatasetError, TypeError) as error:
             return types.CallToolResult(is_error=True, content=[types.TextContent(type="text", text=_json({"error": str(error)}))])
-        summary = f"{params.name}: snapshot {dataset.snapshot_id}. Data is in structuredContent."
+        if isinstance(selected, Dataset):
+            if registry is not None:
+                result = {**result, 'snapshot_id': selected.snapshot_id}
+            summary = f"{params.name}: snapshot {selected.snapshot_id}. Data is in structuredContent."
+        else:
+            summary = f"{params.name}: snapshot registry. Data is in structuredContent."
         return types.CallToolResult(content=[types.TextContent(type="text", text=summary)], structured_content=result)
 
-    return Server("gtnh-data", version="0.1.0", instructions=f"Canonical GTNH snapshot {dataset.snapshot_id} is immutable. {GUIDANCE}",
-                  get_tool_input_schema=lambda name: OPERATIONS[name][1] if name in OPERATIONS else None,
+    instructions = ('Call list_snapshots and pass an exact snapshot_id with every dataset query. '
+                    'Several agents can query different snapshots concurrently. register_snapshot adds '
+                    'a new owned copy without replacing existing captures. ' if registry is not None else
+                    f'Canonical GTNH snapshot {dataset.snapshot_id} is immutable. ')
+    return Server("gtnh-data", version="0.1.0", instructions=instructions + GUIDANCE,
+                  get_tool_input_schema=lambda name: operations[name][1] if name in operations else None,
                   on_list_tools=list_tools, on_call_tool=call_tool,
                   on_list_resources=list_resources, on_read_resource=read_resource)
 
 
-async def run_stdio(dataset: Dataset):
+async def run_stdio(dataset: Dataset | SnapshotRegistry):
     server = create_server(dataset)
     try:
         async with stdio_server() as (read_stream, write_stream):

@@ -2,12 +2,44 @@
 
 Use the connected snapshot to answer a specific question. Start with a small
 lookup, select exact identities, then choose the analysis that proves what the
-user asked. This server has 31 tools. It shares one Dataset owner with the GUI
-and CLI. Tool schemas are the authority for current arguments and bounds.
+user asked. Dataset operations are shared with the GUI and CLI. Tool schemas
+are the authority for current arguments and bounds.
 
 Read this guide once through the MCP resource
 `gtnh-data://guide/query-workflows`. Successful tools put their data once in
 `structuredContent`. The text content is a short receipt, not another result.
+
+## Choose a snapshot
+
+With `mcp --database`, all queries use the configured capture.
+
+With `mcp --registry`, first call `list_snapshots`. Select a capture by its
+name, pack information and date, then retain its exact `snapshot_id`. Include
+that ID in every dataset query and trace-job operation. There is no shared
+active selection. Item IDs, recipe IDs, profiles and jobs belong to one
+snapshot. Resolve names again when changing snapshots.
+
+For example, a registry lookup has this shape:
+
+```text
+find_resources(snapshot_id="ID_FROM_LIST_SNAPSHOTS", q="iron dust", limit=5)
+```
+
+The JSON examples below show single-snapshot calls. In registry mode, add
+`snapshot_id` to their `arguments` objects.
+
+To add a capture, import it with the CLI, then call
+`register_snapshot(database_path="ABSOLUTE_PATH_TO_INDEX",
+name="PACK_VERSION_AND_VARIANT")`. The path must exist on the server computer.
+The registry stores its own index copy and any compatible prepared flow index.
+Allow time and disk space for the copy. Existing snapshot IDs cannot be
+replaced. Re-registering the same snapshot reuses its entry. Profiles remain
+separate and are not copied. New registrations are visible without restarting
+registry servers.
+
+Before material search, check `flow_index_status` and use `rebuild_flow_index`
+if needed. Trace jobs belong to the MCP process that started them and do not
+survive its restart.
 
 ## Choose the operation
 
