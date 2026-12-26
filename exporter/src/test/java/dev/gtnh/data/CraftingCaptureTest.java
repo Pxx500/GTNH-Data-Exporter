@@ -13,6 +13,10 @@ import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.crafting.IRecipe;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTTagList;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.inventory.Container;
+import net.minecraft.inventory.InventoryCrafting;
 import org.junit.Test;
 
 public class CraftingCaptureTest {
@@ -63,6 +67,45 @@ public class CraftingCaptureTest {
             public ItemStack getRecipeOutput() { return output; }
         };
         assertFalse(CraftingCapture.hasStaticOutput(custom));
+        JsonObject conditions = CraftingCapture.outputConditions(custom);
+        assertEquals("unresolved", conditions.get("dynamic_output").getAsString());
+        assertEquals("unsupported_native_class", conditions.getAsJsonObject("native_output_evidence")
+            .get("reason").getAsString());
+        JsonObject staticRecord = CraftingCapture.outputRecord("ordinary", 1, false);
+        assertFalse(staticRecord.has("native_template"));
+        assertEquals(1, staticRecord.getAsJsonObject("chance").get("numerator").getAsInt());
+    }
+
+    @Test
+    public void unhandledOutputRemainsTemplateForEmptyAndFilledInputs() {
+        ItemStack declared = new ItemStack(new Item(), 1, 0);
+        ItemStack input = new ItemStack(new Item(), 1, 0);
+        GTShapedRecipe custom = new GTShapedRecipe(declared, true, false, null, null, "P", 'P', input) {
+            @Override
+            public ItemStack getCraftingResult(InventoryCrafting grid) {
+                ItemStack result = declared.copy();
+                ItemStack contents = grid.getStackInSlot(0);
+                if (contents.hasTagCompound()) result.setTagCompound((NBTTagCompound) contents.getTagCompound().copy());
+                return result;
+            }
+        };
+        InventoryCrafting grid = new InventoryCrafting(new Container() {
+            @Override public boolean canInteractWith(EntityPlayer player) { return false; }
+        }, 1, 1);
+        for (boolean filled : new boolean[] {false, true}) {
+            ItemStack box = input.copy();
+            if (filled) {
+                NBTTagCompound contents = new NBTTagCompound();
+                contents.setTag("Items", new NBTTagList());
+                box.setTagCompound(contents);
+            }
+            grid.setInventorySlotContents(0, box);
+            assertEquals(filled, custom.getCraftingResult(grid).hasTagCompound());
+            assertEquals("unresolved", CraftingCapture.outputConditions(custom).get("dynamic_output").getAsString());
+            JsonObject record = CraftingCapture.outputRecord("declared_template", 1, true);
+            assertTrue(record.get("native_template").getAsBoolean());
+            assertTrue(record.get("chance").isJsonNull());
+        }
     }
 
     @Test

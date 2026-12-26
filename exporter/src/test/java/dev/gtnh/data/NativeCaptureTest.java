@@ -1,13 +1,64 @@
 package dev.gtnh.data;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.*;
 
 import com.google.gson.JsonNull;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTTagByte;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraftforge.oredict.OreDictionary;
 import org.junit.Test;
 
 public class NativeCaptureTest {
+    @Test
+    public void oreDictionaryInputKeepsGroupAndLiteralAlternativesWithIndependentPredicates() throws Exception {
+        ItemStack base = new ItemStack(new Item(), 2, 0);
+        ItemStack external = new ItemStack(new Item(), 7, 4);
+        NBTTagCompound tag = new NBTTagCompound();
+        tag.setByte("mode", (byte) 1);
+        external.setTagCompound(tag);
+        ItemStack wildcard = new ItemStack(new Item(), 1, OreDictionary.WILDCARD_VALUE);
+        JsonObject result = NativeCapture.oreDictionarySlot(base, new ItemStack[] {external, wildcard, null},
+            12, true, (stacks, id, nbt, unify) -> {
+                assertFalse(unify);
+                ItemStack stack = stacks[0];
+                String mode = id >= 0 ? "ore_dict" : stack.getItemDamage() == OreDictionary.WILDCARD_VALUE
+                    ? "wildcard" : "exact";
+                return Jsons.object("role", "consume", "choices", Jsons.array(Jsons.object(
+                    "amount", stack.stackSize, "metadata", stack.getItemDamage(), "nbt", TypedNbt.encode(stack.getTagCompound()),
+                    "match", Jsons.object("mode", mode, "nbt_sensitive", nbt, "group_id", id >= 0 ? "ore:example" : null))));
+            });
+        JsonArray choices = result.getAsJsonArray("choices");
+        assertEquals(3, choices.size());
+        JsonObject group = choices.get(0).getAsJsonObject();
+        JsonObject literal = choices.get(1).getAsJsonObject();
+        JsonObject anyMetadata = choices.get(2).getAsJsonObject();
+        assertEquals("ore_dict", group.getAsJsonObject("match").get("mode").getAsString());
+        assertFalse(group.getAsJsonObject("match").get("nbt_sensitive").getAsBoolean());
+        assertEquals("exact", literal.getAsJsonObject("match").get("mode").getAsString());
+        assertTrue(literal.getAsJsonObject("match").get("nbt_sensitive").getAsBoolean());
+        assertEquals(4, literal.get("metadata").getAsInt());
+        assertEquals(7, literal.get("native_amount").getAsInt());
+        assertEquals(TypedNbt.encode(tag), literal.get("nbt"));
+        assertEquals("wildcard", anyMetadata.getAsJsonObject("match").get("mode").getAsString());
+        for (com.google.gson.JsonElement choice : choices) assertEquals(2, choice.getAsJsonObject().get("amount").getAsInt());
+        assertEquals(7, external.stackSize);
+    }
+    @Test
+    public void nativeValuesPreserveStandaloneTagsInInfusionOutputArrays() throws Exception {
+        NativeCapture capture = new NativeCapture(null, "test");
+        NBTTagByte byteTag = new NBTTagByte((byte) 1);
+        NBTTagCompound compound = new NBTTagCompound();
+        compound.setByte("goggles", (byte) 1);
+        JsonArray values = capture.nativeValue(new Object[] {"goggles", byteTag, compound}).getAsJsonArray();
+        assertEquals("goggles", values.get(0).getAsString());
+        assertEquals(TypedNbt.encode(byteTag), values.get(1));
+        assertEquals(TypedNbt.encode(compound), values.get(2));
+        assertEquals("byte", values.get(1).getAsJsonObject().get("type").getAsString());
+    }
     @Test
     public void exactResourceIdentitySeparatesNativeTagTypesMetadataAndKind() {
         NBTTagCompound byteTag = new NBTTagCompound();

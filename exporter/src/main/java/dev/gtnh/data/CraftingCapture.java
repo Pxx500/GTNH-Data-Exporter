@@ -135,6 +135,7 @@ final class CraftingCapture {
             boolean gtTemplate = false;
             boolean staticGtOutput = false;
             boolean nativeMatchingUnknown = false;
+            boolean unhandled = false;
             if (recipe.getClass() == ShapedRecipes.class) {
                 ShapedRecipes shaped = (ShapedRecipes) recipe;
                 raw = Arrays.asList(shaped.recipeItems);
@@ -162,7 +163,14 @@ final class CraftingCapture {
                 conditions.addProperty("custom_inventory_validator", "native_unknown");
                 gtShapeless++;
             }
-            else { known = false; conditions.addProperty("dynamic_inputs", "unresolved"); }
+            else {
+                known = false;
+                unhandled = true;
+                conditions.addProperty("dynamic_inputs", "unresolved");
+                for (Map.Entry<String, JsonElement> field : outputConditions(recipe).entrySet()) {
+                    conditions.add(field.getKey(), field.getValue());
+                }
+            }
             if (gtTemplate) {
                 JsonObject outputConditions = outputConditions(recipe);
                 staticGtOutput = "resolved_static".equals(outputConditions.get("dynamic_output").getAsString());
@@ -211,10 +219,8 @@ final class CraftingCapture {
             JsonArray outputs = new JsonArray();
             ItemStack output = recipe.getRecipeOutput();
             if (output != null) {
-                JsonObject record = object("resource_id", capture.item(output), "amount", output.stackSize,
-                    "chance", gtTemplate && !staticGtOutput ? null : object("numerator", 1, "denominator", 1));
-                if (gtTemplate && !staticGtOutput) record.addProperty("native_template", true);
-                outputs.add(record);
+                outputs.add(outputRecord(capture.item(output), output.stackSize,
+                    gtTemplate ? !staticGtOutput : unhandled));
             }
             else { known = false; conditions.addProperty("dynamic_output", "unresolved"); }
             capture.emitProcess("minecraft:crafting", "Crafting", inputs, outputs, null, null, null,
@@ -227,5 +233,12 @@ final class CraftingCapture {
             "Exact GTShapedRecipe declared slots captured. Non-NBT, non-electric outputs without configured enchantments or native update behaviors are static. Container and tool accounting remains unresolved");
         capture.coverage("minecraft.crafting.gt_shapeless_declared", "partial", gtShapeless,
               "Exact GTShapelessRecipe declared slots and output decision facts captured. Verified no-op output transformations are static. Private inventory validator and input matching remain unresolved");
+    }
+
+    static JsonObject outputRecord(String resource, int amount, boolean unresolved) {
+        JsonObject record = object("resource_id", resource, "amount", amount,
+            "chance", unresolved ? null : object("numerator", 1, "denominator", 1));
+        if (unresolved) record.addProperty("native_template", true);
+        return record;
     }
 }

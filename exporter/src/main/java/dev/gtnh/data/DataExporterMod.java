@@ -20,7 +20,6 @@ import java.nio.file.Paths;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.WorldSettings;
 import net.minecraft.world.WorldType;
@@ -38,7 +37,7 @@ public final class DataExporterMod {
     private volatile boolean captureStarted;
     private String worldName;
     private final CountDownLatch bootstrapSettled = new CountDownLatch(1);
-    private final AtomicBoolean failureReported = new AtomicBoolean();
+    private final CaptureCompletion completion = new CaptureCompletion();
     private final boolean neiReference = Boolean.getBoolean("gtnh.data.neiReference");
     private final CountDownLatch referenceSettled = new CountDownLatch(1);
     private volatile SnapshotWriter pendingWriter;
@@ -145,7 +144,8 @@ public final class DataExporterMod {
                 pendingManifest.add("files", owned.fileDeclarations());
                 NeiReferenceCapture.capture(pendingDirectory.resolve("nei-reference"), pendingManifest);
             }
-            writer.publish(pendingManifest);
+            writer.prepareManifest(pendingManifest);
+            if (!completion.publish(writer::publishPreparedManifest)) return;
             referenceSettled.countDown();
             LOG.info("Snapshot published at {}", pendingDirectory);
             FMLCommonHandler.instance().exitJava(0, false);
@@ -153,9 +153,9 @@ public final class DataExporterMod {
     }
 
     private void fail(Throwable failure) {
+        if (!completion.fail()) return;
         bootstrapSettled.countDown();
         referenceSettled.countDown();
-        if (!failureReported.compareAndSet(false, true)) return;
         LOG.error("GTNH data capture failed. No valid snapshot has been published", failure);
         FMLCommonHandler.instance().exitJava(2, false);
     }

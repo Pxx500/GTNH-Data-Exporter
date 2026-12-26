@@ -66,11 +66,19 @@ public final class SnapshotWriter implements Closeable {
     }
 
     public void publish(JsonObject manifest) throws IOException {
+        prepareManifest(manifest);
+        publishPreparedManifest();
+    }
+
+    void prepareManifest(JsonObject manifest) throws IOException {
         close();
         manifest.add("files", fileDeclarations());
         Path temporary = directory.resolve("manifest.json.tmp");
         Files.write(temporary, JSON.toJson(manifest).getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE_NEW);
-        Files.move(temporary, directory.resolve("manifest.json"), StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    void publishPreparedManifest() throws IOException {
+        Files.move(directory.resolve("manifest.json.tmp"), directory.resolve("manifest.json"), StandardCopyOption.ATOMIC_MOVE);
     }
 
     public static String sha256(Path path) throws IOException {

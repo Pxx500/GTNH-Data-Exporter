@@ -25,6 +25,7 @@ import net.minecraftforge.fluids.FluidTank;
 /** Reads reviewed crafting views once per crafting registration on the client thread. */
 final class NeiCatalogCapture {
     private final NativeCapture capture;
+    private JsonObject shuttleSource;
 
     NeiCatalogCapture(NativeCapture capture) { this.capture = capture; }
 
@@ -44,6 +45,14 @@ final class NeiCatalogCapture {
     }
 
     void capture() throws IOException {
+        if (cpw.mods.fml.common.Loader.isModLoaded("GalacticraftAmunRa")) {
+            try {
+                shuttleSource = CatalogSources.shuttle(capture);
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                shuttleSource = object("status", "error", "type", error.getClass().getName(), "reason", error.getMessage());
+                capture.coverage("amunra:shuttle", "error", 0, "Native shuttle source could not be read", shuttleSource);
+            }
+        }
         Set<String> selected = catalogs();
         List<ICraftingHandler> handlers = new ArrayList<>(GuiCraftingRecipe.craftinghandlers);
         handlers.addAll(GuiCraftingRecipe.serialCraftingHandlers);
@@ -113,8 +122,13 @@ final class NeiCatalogCapture {
         JsonObject details = object("handler", name, "registrations", registrations.size(),
             "display_count", count, "failures", failures);
         try {
-            JsonObject source = CatalogSources.inspect(name, capture);
-            if (source != null) details.add("native_source", source);
+            JsonObject source = CatalogSources.inspect(name, shuttleSource);
+            if (source != null) {
+                details.add("native_source", source);
+                if (source.has("status") && "error".equals(source.get("status").getAsString())) {
+                    failures.add(object("stage", "native_source", "type", source.get("type"), "reason", source.get("reason")));
+                }
+            }
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             failures.add(object("stage", "native_source", "type", error.getClass().getName(), "reason", error.getMessage()));
         }

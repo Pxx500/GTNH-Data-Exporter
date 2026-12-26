@@ -34,7 +34,7 @@ final class CatalogSources {
 
     private CatalogSources() {}
 
-    static JsonObject inspect(String name, NativeCapture capture) throws ReflectiveOperationException, IOException {
+    static JsonObject inspect(String name, JsonObject shuttleSource) throws ReflectiveOperationException {
         switch (name) {
             case IC2 + "BlastFurnaceRecipeHandler": return machine("blastfurance", Recipes.blastfurance);
             case IC2 + "BlockCutterRecipeHandler": return machine("blockcutter", Recipes.blockcutter);
@@ -77,7 +77,7 @@ final class CatalogSources {
             case AMUN + "ARCircuitFab":
                 return recipes(HELPER + ".getCircuitFabricatorRecipes", invoke(HELPER, "getCircuitFabricatorRecipes"));
             case AMUN + "ARNasaWorkbenchShuttle":
-                return shuttle(capture);
+                return shuttleSource;
             case "logisticspipes.nei.NEISolderingStationRecipeManager":
                 return recipes("SolderingStationRecipes.getRecipes",
                     invoke("logisticspipes.recipes.SolderingStationRecipes", "getRecipes"));
@@ -112,12 +112,16 @@ final class CatalogSources {
     }
 
     @SuppressWarnings("unchecked")
-    private static JsonObject shuttle(NativeCapture capture) throws ReflectiveOperationException, IOException {
+    static JsonObject shuttle(NativeCapture capture) throws ReflectiveOperationException, IOException {
         Object shuttle = field("de.katzenpapst.amunra.item.ARItems", "shuttleItem");
         Collection<?> recipes = (Collection<?>) Class.forName(HELPER)
             .getMethod("getAllRecipesFor", Item.class).invoke(null, shuttle);
         String owner = HELPER + ".getAllRecipesFor(shuttleItem)";
-        if (recipes == null) return recipes(owner, null);
+        if (recipes == null) {
+            capture.coverage("amunra:shuttle", "partial", 0, "Native shuttle source unavailable",
+                object("source_status", "unavailable"));
+            return recipes(owner, null);
+        }
         Class<?> api = Class.forName("micdoodle8.mods.galacticraft.api.recipe.INasaWorkbenchRecipe");
         int count = 0;
         for (Object recipe : recipes) {

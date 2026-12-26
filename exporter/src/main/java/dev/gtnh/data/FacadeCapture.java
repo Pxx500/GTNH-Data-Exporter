@@ -26,7 +26,8 @@ final class FacadeCapture {
         Item item = AEApi.instance().definitions().items().facade().maybeItem().orNull();
         ItemStack anchor = AEApi.instance().definitions().parts().cableAnchor().maybeStack(1).orNull();
         if (!(item instanceof ItemFacade facade) || anchor == null) {
-            capture.coverage(FAMILY, "partial", 0, "Facade item or cable anchor unavailable");
+            capture.coverage(FAMILY, "partial", 0, "Facade item or cable anchor unavailable",
+                object("source_status", "unavailable"));
             return;
         }
         List<?> recipes = CraftingManager.getInstance().getRecipeList();
@@ -62,6 +63,6 @@ final class FacadeCapture {
             }
         }
         capture.coverage(FAMILY, "partial", count, "Registered FacadeRecipe results for catalog textures",
-            object("registrations", registrations, "rejected_examples", rejected));
+            object("source_status", "available", "registrations", registrations, "rejected_examples", rejected));
     }
 }

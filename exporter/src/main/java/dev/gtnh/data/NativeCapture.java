@@ -85,8 +85,12 @@ final class NativeCapture {
     private int unknownMetadata;
 
     NativeCapture(SnapshotWriter writer) {
+        this(writer, Loader.instance().getIndexedModList().get("gregtech").getVersion());
+    }
+
+    NativeCapture(SnapshotWriter writer, String gtVersion) {
         this.writer = writer;
-        materialFacts = new MaterialFacts(Loader.instance().getIndexedModList().get("gregtech").getVersion());
+        materialFacts = new MaterialFacts(gtVersion);
     }
 
     void capture() throws IOException {
@@ -427,7 +431,10 @@ final class NativeCapture {
                             && representative.getItemDamage() == base.getItemDamage() && nativeInput.usesNbtMatching)
                             nativeNbtMatching = true;
                     }
-                    JsonObject slot = itemSlot(choices, oreId, nativeNbtMatching, true);
+                    JsonObject slot = oreId >= 0
+                        ? oreDictionarySlot(base, alternatives != null && index < alternatives.length
+                            ? alternatives[index] : null, oreId, recipe.isNBTSensitive)
+                        : itemSlot(choices, -1, nativeNbtMatching, true);
                     slot.addProperty("native_slot", index);
                     slot.add("consumption_chance", chance(recipe.getInputChance(index)));
                     inputs.add(slot);
@@ -637,6 +644,33 @@ final class NativeCapture {
         return object("role", presence ? "presence" : "consume", "choices", choices);
     }
 
+    private JsonObject oreDictionarySlot(ItemStack base, ItemStack[] alternatives, int oreId, boolean sensitive)
+        throws IOException {
+        return oreDictionarySlot(base, alternatives, oreId, sensitive, this::itemSlot);
+    }
+
+    interface ItemSlotEncoder {
+        JsonObject encode(ItemStack[] stacks, int oreId, boolean sensitive, boolean unify) throws IOException;
+    }
+
+    static JsonObject oreDictionarySlot(ItemStack base, ItemStack[] alternatives, int oreId, boolean sensitive,
+        ItemSlotEncoder encoder) throws IOException {
+        JsonObject slot = encoder.encode(new ItemStack[] {base}, oreId, false, false);
+        if (alternatives == null) return slot;
+        JsonArray choices = slot.getAsJsonArray("choices");
+        for (ItemStack alternative : alternatives) {
+            if (alternative == null) continue;
+            ItemStack declared = alternative.copy();
+            declared.stackSize = base.stackSize;
+            JsonObject exact = encoder.encode(new ItemStack[] {declared}, -1, sensitive, false);
+            for (JsonElement choice : exact.getAsJsonArray("choices")) {
+                choice.getAsJsonObject().addProperty("native_amount", alternative.stackSize);
+                choices.add(choice);
+            }
+        }
+        return slot;
+    }
+
     private String unifiedGroup(ItemStack original) throws IOException {
         ItemStack unified = GTOreDictUnificator.get(original.copy());
         String key = item(unified == null ? original : unified);
@@ -681,6 +715,7 @@ final class NativeCapture {
     }
 
     JsonElement nativeValue(Object value) throws IOException {
+        if (value instanceof net.minecraft.nbt.NBTBase) return TypedNbt.encode((net.minecraft.nbt.NBTBase) value);
         if (value instanceof EyeOfHarmonyRecipe) return eyeOfHarmonyDeclaration((EyeOfHarmonyRecipe) value);
         if (value != null && value.getClass() == Sievert.class) {
             Sievert sievert = (Sievert) value;
