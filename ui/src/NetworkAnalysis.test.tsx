@@ -50,13 +50,14 @@ test('human energy summaries round decimals and percentages while the full recor
 
 test('energy sends only explicitly allowed feeds and profile scope, never profile basics implicitly',async()=>{
   let body:Record<string,unknown>|undefined
+  let requests=0
   vi.stubGlobal('fetch',vi.fn(async(input:string,options?:RequestInit)=>{
     const url=new URL(input,'http://localhost')
     if(url.pathname==='/api/boundary-profiles')return new Response(JSON.stringify({snapshot_id:'fixture',items:[profile]}))
     if(url.pathname==='/api/resources')return new Response(JSON.stringify({snapshot_id:'fixture',items:resources.filter(item=>item.display_name.toLowerCase().includes(url.searchParams.get('q')!.toLowerCase())),total:1,offset:0,limit:8}))
     if(url.pathname.startsWith('/api/resources/'))return new Response(JSON.stringify({snapshot_id:'fixture',item:resources.find(item=>url.pathname.endsWith(item.id))}))
     if(url.pathname==='/api/processes')return new Response(JSON.stringify({snapshot_id:'fixture',items:[process],total:1,offset:0,limit:50}))
-    if(url.pathname==='/api/energy-audit'){body=JSON.parse(options!.body as string);return new Response(JSON.stringify(empty))}
+    if(url.pathname==='/api/energy-audit'){requests++;body=JSON.parse(options!.body as string);return new Response(JSON.stringify({...empty,status:'incomplete',search:{complete:false,limit_reasons:['timeout']}}))}
     throw new Error(`Unexpected ${input}`)
   }))
   render(<NetworkAnalysis snapshotId="fixture" profile={profile} onProfileChange={vi.fn()} onSelect={vi.fn()}/>)
@@ -77,6 +78,9 @@ test('energy sends only explicitly allowed feeds and profile scope, never profil
   expect(body).toMatchObject({primary_feed_id:'water',target_id:'hydrogen',benchmark_process_id:'benchmark',profile_id:'basics',allowed_feed_ids:['water'],max_depth:8,max_processes:200,max_variants:128,max_resources:512})
   expect((body!.allowed_feed_ids as string[])).not.toContain('other')
   expect(body!.start_stock).toBeNull()
+  expect(requests).toBe(1)
+  fireEvent.click(screen.getByRole('button',{name:'Run energy audit'}))
+  await waitFor(()=>expect(requests).toBe(2))
   fireEvent.click(screen.getByText('Advanced settings: Network bounds and initial stock'))
   const stockEditor=screen.getByRole('group',{name:'Declared initial stocks'})
   fireEvent.change(within(stockEditor).getByRole('combobox',{name:'Add declared initial stocks'}),{target:{value:'Water'}})

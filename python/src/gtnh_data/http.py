@@ -64,15 +64,15 @@ def create_app(dataset: Dataset, ui_dist: str | Path | None = None) -> FastAPI:
     def boundary_profiles():
         return dataset.list_boundary_profiles()
 
-    @app.get('/api/boundary-profiles/{profile_id}')
+    @app.get('/api/boundary-profiles/{profile_id:path}')
     def boundary_profile(profile_id: str):
         return dataset.get_boundary_profile(profile_id)
 
-    @app.post('/api/boundary-profiles/{profile_id}')
+    @app.post('/api/boundary-profiles/{profile_id:path}')
     def save_boundary_profile(profile_id: str, arguments: dict = Body(...)):
         return structured('save_boundary_profile', dict(arguments, profile_id=profile_id))
 
-    @app.delete('/api/boundary-profiles/{profile_id}')
+    @app.delete('/api/boundary-profiles/{profile_id:path}')
     def delete_boundary_profile(profile_id: str, arguments: dict = Body(default={})):
         return structured('delete_boundary_profile', dict(arguments, profile_id=profile_id))
 

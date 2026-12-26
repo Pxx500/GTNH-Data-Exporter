@@ -274,6 +274,26 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(json.loads(output.getvalue()), expected)
 
+    def test_slash_profile_created_by_cli_can_be_read_updated_and_deleted_by_http(self):
+        request = self.root / 'profile.json'
+        request.write_text(json.dumps({'name': 'Ore LV', 'base_resource_ids': ['a']}), encoding='utf-8')
+        with redirect_stdout(StringIO()):
+            self.assertEqual(main(['save-boundary-profile', 'ore/LV', '--request-file', str(request),
+                                   '--database', str(self.database)]), 0)
+        with TestClient(create_app(self.dataset)) as client:
+            path = '/api/boundary-profiles/ore%2FLV'
+            read = client.get(path)
+            self.assertEqual(read.status_code, 200, read.text)
+            self.assertEqual(read.json()['item']['id'], 'ore/LV')
+            revision = read.json()['item']['revision']
+            updated = client.post(path, json={'name': 'Ore MV', 'base_resource_ids': ['b'],
+                                              'expected_revision': revision})
+            self.assertEqual(updated.status_code, 200, updated.text)
+            self.assertEqual(updated.json()['item']['name'], 'Ore MV')
+            deleted = client.request('DELETE', path, json={'expected_revision': updated.json()['item']['revision']})
+            self.assertEqual(deleted.status_code, 200, deleted.text)
+            self.assertEqual(client.get(path).status_code, 404)
+
     def test_network_http_and_cli_forward_profiles_benchmark_feeds_and_exact_accounting(self):
         self.dataset.save_boundary_profile('basics', name='Basics', base_resource_ids=['a'])
         common = dict(target_id='b', target_amount=2, max_depth=3, max_processes=20, max_variants=20, max_resources=32,
