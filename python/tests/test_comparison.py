@@ -210,6 +210,28 @@ class ComparisonTests(unittest.TestCase):
         row['hierarchy'][0]['source']['sha256'] = '0' * 64
         self.assertEqual(status(), 'unresolved')
 
+    def test_native_registry_and_nei_examples_have_separate_denominators(self):
+        directory, _ = self.inventory_fixture()
+        manifest = json.loads((directory / 'manifest.json').read_text())
+        mod = manifest['pack']['mods'][0]
+        name = 'net.bdew.gendustry.nei.ExtractorHandler'
+        profile = (mod['id'], 'views', '')
+        row = {'native_class': name, 'registration_key': 'extractor', 'hierarchy': [{'class': name,
+            'source': {'status': 'jar', 'basis': 'unique_class_resource', 'file': mod['source'],
+                       'sha256': mod['sha256'], 'owner_candidates': [mod]}}]}
+        views, native = 'nei:' + name, 'gendustry:extractor'
+        families = {key: {'canonical_records': count, 'handler_registration_keys': []}
+                    for key, count in ((views, 25), (native, 3))}
+        domains = {views: [{'records': 25, 'status': 'partial', 'details': {
+            'handler': name, 'display_count': 25, 'failures': []}}],
+            native: [{'records': 3, 'status': 'partial'}]}
+        report = comparison._catalog_capture(row, profile, manifest, families, domains)
+        self.assertEqual(report['status'], 'partially_covered_declarations')
+        self.assertEqual([source['canonical_records'] for source in report['sources']], [25, 3])
+        domains[native][0]['records'] = 4
+        report = comparison._catalog_capture(row, profile, manifest, families, domains)
+        self.assertEqual(report['status'], 'capture_error')
+
     def test_inventory_lists_unbound_families_and_empty_gt_maps_and_fuel_is_not_furnace(self):
         directory, reference = self.inventory_fixture()
         manifest_path = directory / 'manifest.json'

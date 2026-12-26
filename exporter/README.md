@@ -75,6 +75,11 @@ report with `python scripts/compare_nei.py PATH_TO_SNAPSHOT --mode coverage
 - Native declarations include Avaritia compression, Botania brewing, elven
   trades and Pure Daisy, Forestry fabrication and smelting, fermentation
   and moistening, and EnderIO enchanting, Vat, Slice and Splice and Soul Binder
+- TConstruct table and basin casting, Thaumcraft crucible, infusion and
+  arcane crafting, Gendustry DNA sources, samples and mutation settings,
+  AE2 facade examples and AmunRa shuttle workbench slots have independent
+  native declarations. Client catalogs use the initialized mod registries
+  and keep the NEI examples separately
 - Selected NEI crafting handlers supply display catalogs. See
   [the catalog rules](src/main/resources/nei-catalogs.txt) and
   [the declaration contract](../FORMAT.md#catalog-declarations-and-nei-displays)

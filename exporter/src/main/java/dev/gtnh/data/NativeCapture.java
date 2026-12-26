@@ -102,6 +102,8 @@ final class NativeCapture {
         new BotaniaCapture(this).capture();
         new WorldgenCapture(this, writer).capture();
         spacePumping();
+        if (Loader.isModLoaded("TConstruct")) new CastingCapture(this).capture();
+        if (Loader.isModLoaded("Thaumcraft")) new ThaumcraftCapture(this).capture();
     }
 
     void finishCoverage() throws IOException {

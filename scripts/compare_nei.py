@@ -958,6 +958,24 @@ NATIVE_CATALOGS = {
 }
 
 
+# Compare native counts with their own stream. One registry entry can generate many views.
+NATIVE_VIEW_SOURCES = {
+    'de.katzenpapst.amunra.nei.recipehandler.ARNasaWorkbenchShuttle': ('amunra:shuttle', 'RecipeHelper.getAllRecipesFor(shuttleItem)'),
+    'tconstruct.plugins.nei.RecipeHandlerCastingTable': ('tconstruct:casting_table', 'Table casting recipes'),
+    'tconstruct.plugins.nei.RecipeHandlerCastingBasin': ('tconstruct:casting_basin', 'Basin casting recipes'),
+    'net.bdew.gendustry.nei.SamplerHandler': ('gendustry:sampler', 'GeneticsCache.geneSamples'),
+    'net.bdew.gendustry.nei.ExtractorHandler': ('gendustry:extractor', 'LiquidDNASources.values'),
+    'net.bdew.gendustry.nei.MutatronHandler': ('gendustry:mutatron', 'Forestry mutations and Mutatron overrides'),
+    'appeng.integration.modules.NEIHelpers.NEIFacadeRecipeHandler': ('appliedenergistics2:facade', 'Registered FacadeRecipe'),
+    'com.gtnewhorizons.aspectrecipeindex.nei.AlchemyRecipeHandler': ('thaumcraft:crucible', 'CrucibleRecipe'),
+    'com.gtnewhorizons.aspectrecipeindex.nei.InfusionRecipeHandler': ('thaumcraft:infusion', 'InfusionRecipe'),
+    'com.gtnewhorizons.aspectrecipeindex.nei.arcaneworkbench.ShapedArcaneRecipeHandler':
+        ('thaumcraft:arcane_shaped', 'ShapedArcaneRecipe'),
+    'com.gtnewhorizons.aspectrecipeindex.nei.arcaneworkbench.ShapelessArcaneRecipeHandler':
+        ('thaumcraft:arcane_shapeless', 'ShapelessArcaneRecipe'),
+}
+
+
 def _catalog_profiles():
     profiles = dict(NATIVE_CATALOGS)
     path = Path(__file__).resolve().parents[1] / 'exporter/src/main/resources/nei-catalogs.txt'
@@ -990,7 +1008,12 @@ def _catalog_capture(row, profile, manifest, families, domains):
     sources = [('nei:' + name if views else mode, proof)]
     if mode == 'forestry:fabricator':
         sources.append(('forestry:fabricator_smelting', 'RecipeManagers.fabricatorSmeltingManager.recipes'))
+    if views and name in NATIVE_VIEW_SOURCES:
+        native = NATIVE_VIEW_SOURCES[name]
+        if native[0] in domains or native[0] in families:
+            sources.append(native)
     for family, evidence in sources:
+        display = family.startswith('nei:')
         domain = family if views or name in NATIVE_CATALOGS else family.replace(':', '.')
         coverage = domains.get(domain, [])
         stats = families.get(family)
@@ -998,11 +1021,13 @@ def _catalog_capture(row, profile, manifest, families, domains):
         if not coverage:
             capture.update(status='adapter_missing', reason=evidence + ' has no capture in this snapshot')
             continue
-        status = 'display_only' if views else 'covered_declarations'
+        status = 'display_only' if display else 'covered_declarations'
         if len(coverage) != 1 or coverage[0]['status'] not in ('complete', 'partial') or coverage[0]['records'] != count:
             status = 'capture_error'
-        elif views:
+        elif display:
             details = coverage[0].get('details', {})
+            if 'native_source' in details:
+                capture['native_observation'] = details['native_source']
             if details.get('handler') != name or details.get('display_count') != count or details.get('failures') != []:
                 status = 'capture_error'
             elif not count:
@@ -1011,6 +1036,9 @@ def _catalog_capture(row, profile, manifest, families, domains):
             stats['handler_registration_keys'].append(row['registration_key'])
         capture['sources'].append({'family': family, 'domain': domain, 'canonical_records': count,
             'coverage': coverage, 'mapping_proof': evidence, 'capture_status': status})
+        if views and not display and status == 'covered_declarations':
+            status = 'partially_covered_declarations'
+            proof = evidence + ' and independent NEI views. No one-to-one mapping or execution is implied'
         if capture['status'] not in ('adapter_missing', 'capture_error'):
             capture.update(status=status, reason=evidence if status == 'capture_error' else proof)
     return capture
@@ -1223,6 +1251,8 @@ def _inventory_coverage(snapshot, inventory):
     family_domains = {binding[1]: binding[2] for binding in INVENTORY_BINDINGS.values()}
     family_domains.update(gt_domains)
     family_domains.update({family: family for _, family, _ in NATIVE_CATALOGS.values()})
+    family_domains.update({family: family for family, _ in NATIVE_VIEW_SOURCES.values()})
+    family_domains['thaumcraft:infusion_enchantment'] = 'thaumcraft:infusion_enchantment'
     family_domains.update({key: key for key in families if key.startswith('nei:')})
     family_domains['gtnhintergalactic:space_pumping'] = 'gtnhintergalactic.space_pumping'
     family_domains['forestry:fabricator_smelting'] = 'forestry:fabricator_smelting'
@@ -1367,6 +1397,13 @@ def inventory_markdown(report):
             row['accounting']['status'], row['comparison_verification']['status'],
             row['capture']['reason'] + ' '.join(' ' + item['reason'] for item in row['capture'].get('limitations', []))]
         lines.append('| ' + ' | '.join(cell(value) for value in values) + ' |')
+    observed = {row['native_class']: row['capture']['native_observation'] for row in report['handlers']
+                if 'native_observation' in row['capture']}
+    if observed:
+        lines += ['', '## Native observations', '', 'Counts refer to the indicated registry, item types or loot pools.',
+                  '', '| Handler | Native observation |', '|---|---|']
+        for name, observation in sorted(observed.items()):
+            lines.append(f'| {cell(name)} | {cell(json.dumps(observation, sort_keys=True))} |')
     lines += ['', '## Canonical source families', '', '| Family | Records | Bound registrations |', '|---|---|---|']
     for family in report['canonical_sources']['families']:
         lines.append('| ' + ' | '.join(cell(value) for value in (family['family'], family['canonical_records'],

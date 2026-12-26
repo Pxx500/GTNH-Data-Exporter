@@ -508,6 +508,20 @@ a registered identity has `chance=null`. Invalid nominal stacks remain
 in `conditions.unresolved_products`. No quantity ledger follows from these
 declarations. Use declared input lookup to find literal choices.
 
+TConstruct casting keeps the metal and cast slots, cast consumption, NBT
+flag and cooling time. Thaumcraft records declared research and aspects.
+Infusion stores base instability and the registered central item, components
+and product without calling stack-dependent calculations. The
+`thaumcraft.crafting` coverage entry accounts for the complete registry
+by family and lists unhandled classes separately.
+
+Gendustry preserves the native DNA lookup keys, sample alleles and contributing
+species, and Forestry mutations with their Mutatron settings. DNA quantities
+come from the fluid registry. An exact damage key takes precedence over
+32767. Forestry breeding chance does not determine Mutatron yield. AE2
+facades use the registered recipe on a grid built from each catalog texture.
+AmunRa workbench inputs preserve the native integer slot in `grid_slot`.
+
 Families named `nei:<handler class>` have `conditions.scope=nei_display_only`.
 The exporter queries each selected crafting registration once. Repeated
 classes share a coverage record and retain separate views. Usage registrations
@@ -522,7 +536,12 @@ including zero display quantities. Gendustry Extractor retains its native
 `extractor_out` scalar. Custom renderer state, machine predicates, energy
 and random outcomes may be absent. Read the family's coverage entry for
 registration counts, display counts and failures. An empty query establishes
-only that the all-recipes view returned no rows.
+only that the all-recipes view returned no rows. Selected handlers also
+carry `coverage.details.native_source` with an independent registry count,
+configuration flags, item types or loot pool sizes. An absent source and a
+read failure are distinct from a measured zero. Et Futurum smelting uses the
+handler's overlay identifier and reports explicit entries and blacklist
+size separately from the filtered furnace views.
 
 ## Independent NEI reference
 

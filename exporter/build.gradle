@@ -12,6 +12,10 @@ dependencies {
     implementation('com.github.GTNewHorizons:EnderIO:2.10.49:dev')
     implementation('com.github.GTNewHorizons:ForestryMC:4.11.39:dev')
     implementation('com.github.GTNewHorizons:Botania:1.13.38-GTNH:dev')
+    compileOnly('com.github.GTNewHorizons:TinkersConstruct:1.14.126-GTNH:dev') { transitive = false }
+    compileOnly('com.github.GTNewHorizons:Applied-Energistics-2-Unofficial:rv3-beta-1104-GTNH:dev') { transitive = false }
+    compileOnly('thaumcraft:Thaumcraft:1.7.10-4.2.3.5:dev')
+    compileOnly('net.industrial-craft:industrialcraft-2:2.2.828-experimental:dev')
     testImplementation('junit:junit:4.13.2')
 }
 

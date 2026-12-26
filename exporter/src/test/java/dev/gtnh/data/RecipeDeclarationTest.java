@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.Set;
 import org.junit.Test;
 
@@ -17,6 +18,15 @@ public class RecipeDeclarationTest {
         assertTrue(catalogs.contains("forestry.factory.recipes.nei.NEIHandlerBottler"));
         assertFalse(catalogs.contains("forestry.factory.recipes.nei.NEIHandlerFermenter"));
         assertFalse(catalogs.contains("li.cil.oc.integration.nei.CallbackDocHandler"));
+    }
+
+    @Test
+    public void separatesAbsentSourcesFromEmptyAndPopulatedRegistries() {
+        JsonObject absent = CatalogSources.recipes("example", null);
+        assertEquals("absent", absent.get("status").getAsString());
+        assertFalse(absent.has("registry_count"));
+        assertEquals(0, CatalogSources.recipes("example", Collections.emptyMap()).get("registry_count").getAsInt());
+        assertEquals(1, CatalogSources.recipes("example", Collections.singletonList("recipe")).get("registry_count").getAsInt());
     }
 
     @Test

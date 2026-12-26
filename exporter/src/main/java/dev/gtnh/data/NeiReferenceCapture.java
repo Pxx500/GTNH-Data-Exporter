@@ -436,6 +436,12 @@ final class NeiReferenceCapture implements Closeable {
     }
 
     static ICraftingHandler allRecipes(ICraftingHandler original) {
+        String name = original.getClass().getName();
+        // These two handlers inherit the vanilla smelting filter but register only a custom overlay
+        if (name.equals("ganymedes01.etfuturum.compat.nei.BlastFurnaceRecipeHandler")
+            || name.equals("ganymedes01.etfuturum.compat.nei.SmokerRecipeHandler")) {
+            return original.getRecipeHandler(((TemplateRecipeHandler) original).getOverlayIdentifier());
+        }
         ICraftingHandler handler = original instanceof TemplateRecipeHandler
             ? ((TemplateRecipeHandler) original).getAllRecipeHandler() : original.getRecipeHandler("all");
         if (handler == null) throw new IllegalStateException("Native all-recipes query returned null");

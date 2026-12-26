@@ -15,6 +15,18 @@ from .artifacts import process, resource, snapshot
 
 
 NATIVE_FIELDS = {
+    'amunra:shuttle': ('native_class',),
+    'thaumcraft:infusion_enchantment': ('base_instability', 'base_xp', 'enchantment_id'),
+    'appliedenergistics2:facade': ('crafting_manager_index',),
+    'gendustry:extractor': ('metadata_key', 'machine'),
+    'gendustry:mutatron': ('root', 'parent_0', 'parent_1', 'result_species', 'mutation_setting', 'machine'),
+    'gendustry:sampler': ('root', 'chromosome', 'allele', 'species', 'machine'),
+    'tconstruct:casting_table': ('consume_cast', 'ignore_nbt', 'cool_time'),
+    'tconstruct:casting_basin': ('consume_cast', 'ignore_nbt', 'cool_time'),
+    'thaumcraft:crucible': ('native_class',),
+    'thaumcraft:infusion': ('base_instability',),
+    'thaumcraft:arcane_shaped': ('width', 'height'),
+    'thaumcraft:arcane_shapeless': ('native_class',),
     'avaritia:compressor': ('cost',),
     'botania:brewery': ('brew_key', 'mana'),
     'botania:elven_trade': (),
@@ -61,6 +73,19 @@ class CatalogCaptureTests(unittest.TestCase):
         root = Path(os.environ['GTNH_CATALOG_SNAPSHOT'])
         with gzip.open(root / 'coverage.jsonl.gz', 'rt', encoding='utf-8') as stream:
             coverage = {row['domain']: row for row in map(json.loads, stream)}
+        sources = {key: row['details']['native_source'] for key, row in coverage.items()
+                   if key.startswith('nei:') and 'native_source' in row['details']}
+        self.assertEqual(len(sources), 27)
+        self.assertTrue(all(source['source'] for source in sources.values()))
+        self.assertEqual(sources['nei:ic2.neiIntegration.core.recipehandler.MaceratorRecipeHandler']['registry_count'], 0)
+        self.assertGreater(sources['nei:ic2.neiIntegration.core.recipehandler.LatheRecipeHandler']['lathe_item_types'], 0)
+        for handler in ('SmokerRecipeHandler', 'BlastFurnaceRecipeHandler'):
+            domain = 'nei:ganymedes01.etfuturum.compat.nei.' + handler
+            self.assertGreater(coverage[domain]['records'], 0)
+            self.assertIn('declared_count', sources[domain])
+        tc = coverage['thaumcraft.crafting']
+        self.assertEqual(tc['records'], sum(tc['details']['declarations'].values())
+                         + sum(tc['details']['other_classes'].values()))
         counts = Counter()
         with gzip.open(root / 'processes.jsonl.gz', 'rt', encoding='utf-8') as stream:
             for record in map(json.loads, stream):
@@ -110,7 +135,32 @@ class CatalogCaptureTests(unittest.TestCase):
         for field in NATIVE_FIELDS[family]:
             self.assertIsNotNone(conditions[field], record['id'])
         slots = conditions['native_inputs']
-        if family in ('botania:brewery', 'botania:pure_daisy', 'enderio:enchanter', 'forestry:fermenter'):
+        if family.startswith('gendustry:'):
+            self.assertGreater(conditions['machine']['mj_per_item'], 0)
+            self.assertIn('labware_consume_chance', conditions['machine'])
+        if family == 'amunra:shuttle':
+            indices = [slot['grid_slot'] for slot in slots]
+            self.assertTrue(indices)
+            self.assertEqual(indices, sorted(set(indices)))
+            self.assertTrue(record['outputs'])
+        elif family == 'appliedenergistics2:facade':
+            self.assertEqual([slot['grid_slot'] for slot in slots], [1, 3, 5, 7, 4])
+            self.assertEqual([output['amount'] for output in record['outputs']], [4])
+        elif family == 'gendustry:extractor':
+            self.assertEqual([slot['native_origin'] for slot in slots], ['dna_source'])
+            self.assertEqual(record['outputs'][0]['type'], 'fluid_stack')
+        elif family == 'gendustry:mutatron':
+            self.assertEqual(slots[0]['choices'][0]['type'], 'fluid_stack')
+            self.assertEqual(record['outputs'], [])
+        elif family.startswith('tconstruct:'):
+            self.assertEqual([slot['native_origin'] for slot in slots], ['casting_metal', 'cast'])
+            self.assertTrue(slots[0]['choices'])
+        elif family.startswith('thaumcraft:'):
+            self.assertIn('research', conditions)
+            self.assertIn('aspects', conditions)
+            if family == 'thaumcraft:infusion':
+                self.assertEqual(slots[0]['native_origin'], 'central')
+        elif family in ('botania:brewery', 'botania:pure_daisy', 'enderio:enchanter', 'forestry:fermenter'):
             self.assertEqual(record['outputs'], [], record['id'])
         elif family == 'forestry:fabricator':
             self.assertEqual(len(slots), conditions['width'] * conditions['height'] + 2)

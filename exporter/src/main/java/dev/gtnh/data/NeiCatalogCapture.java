@@ -53,6 +53,8 @@ final class NeiCatalogCapture {
             if (selected.contains(name)) byClass.computeIfAbsent(name, key -> new ArrayList<>()).add(handler);
         }
         for (Map.Entry<String, List<ICraftingHandler>> group : byClass.entrySet()) catalog(group.getValue(), group.getKey());
+        if (cpw.mods.fml.common.Loader.isModLoaded("appliedenergistics2")) new FacadeCapture(capture).capture();
+        if (cpw.mods.fml.common.Loader.isModLoaded("gendustry")) new GendustryCapture(capture).capture();
     }
 
     private void catalog(List<ICraftingHandler> registrations, String name) throws IOException {
@@ -108,9 +110,16 @@ final class NeiCatalogCapture {
         } catch (RuntimeException | LinkageError error) {
             failures.add(object("type", error.getClass().getName(), "reason", error.getMessage()));
         }
+        JsonObject details = object("handler", name, "registrations", registrations.size(),
+            "display_count", count, "failures", failures);
+        try {
+            JsonObject source = CatalogSources.inspect(name, capture);
+            if (source != null) details.add("native_source", source);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+            failures.add(object("stage", "native_source", "type", error.getClass().getName(), "reason", error.getMessage()));
+        }
         capture.coverage(family, failures.size() == 0 ? "partial" : "error", emitted,
-            "NEI all-recipes display. Custom rendering, predicates, yield and execution are not inferred",
-            object("handler", name, "registrations", registrations.size(), "display_count", count, "failures", failures));
+            "NEI all-recipes display. Custom rendering, predicates, yield and execution are not inferred", details);
     }
 
     private void slot(RecipeDeclaration entry, PositionedStack stack, String origin) throws IOException {
