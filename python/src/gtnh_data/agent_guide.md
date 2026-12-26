@@ -190,8 +190,13 @@ stock includes presence requirements. Don't subtract the presence map to
 infer consumed stock. Use the existing selected-path accounting workflow
 when you need a specific concrete scenario.
 
-Material search skips sequences of two or three recipes when every supported,
-certain case returns at least as much of the entering resource as it consumes,
+Among equal minimum-hop candidates, material search uses the accumulated
+material score before resource IDs. Two opaque declarations with the same
+resource kind and prefix provide only uncertain evidence of a change in
+composition. Neither hint changes which recipes match.
+
+Material search checks sequences of two or more recipes up to the requested
+depth. It skips a sequence when every supported, certain case returns at least as much of the entering resource as it consumes,
 even if other ingredients produce a new output. The final recipe must declare
 that return. Unknown or incomplete accounting keeps the path eligible, as does an
 explicitly required resource inside the window. Inspect

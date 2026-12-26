@@ -49,6 +49,19 @@ def recovery_fixture(root, *, explicit=True):
 
 
 class FlowIndexTests(unittest.TestCase):
+    def test_equal_hop_reference_prefers_material_continuity_before_resource_id(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rows = [material(rid, 'Carbon') for rid in ('start', 'z-feed', 'target')]
+            rows.append(material('a-container', 'Empty'))
+            recipes = [process('make-' + mid, [slot(choice('start'))], [mid]) for mid in ('a-container', 'z-feed')]
+            recipes += [process('use-' + mid, [slot(choice(mid))], ['target']) for mid in ('a-container', 'z-feed')]
+            dataset = Dataset.import_snapshot(snapshot(root / 'capture', resources=rows, processes=recipes),
+                                              root / 'index.sqlite')
+            result = dataset.trace_processes(start_id='start', target_id='target', path_selection='material', max_paths=1)
+            self.assertEqual(result['search']['hop_reference']['hops'], 2)
+            self.assertEqual(result['search']['reference_candidate']['resource_ids'], ['start', 'z-feed', 'target'])
+
     def test_material_paths_prefer_electric_blast_furnace_without_bypassing_tiers(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

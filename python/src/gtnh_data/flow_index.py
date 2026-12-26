@@ -86,15 +86,18 @@ def _declaration_basis(node):
 
 
 def material_comparison(left, right):
-    left_tokens, left_basis = left
-    right_tokens, right_basis = right
+    left_tokens, left_basis, left_form = left
+    right_tokens, right_basis, right_form = right
     if left_tokens & right_tokens:
         return 0
     if not left_tokens or not right_tokens:
         return 1
     # Declaration completeness is evidence scope, not purity or atom provenance.
+    # Missing component trees do not establish disjoint composition for two
+    # intermediates of the same form (for example, two different dusts).
     if ((left_basis == 'structured_complete' and right_basis in ('opaque', 'partial'))
-            or (right_basis == 'structured_complete' and left_basis in ('opaque', 'partial'))):
+            or (right_basis == 'structured_complete' and left_basis in ('opaque', 'partial'))
+            or (left_basis == right_basis == 'opaque' and left_form == right_form)):
         return 1
     return 4
 
@@ -530,7 +533,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                  'reference_retained': False, 'reference_replaced': False,
                  'resource_ids': [], 'process_ids': [], 'compatible_improvement_turns': 0, 'charged_work': 0}
     search['reference_candidate'] = incumbent
-    contribution = {'policy': 'reject_source_return_windows', 'scope': 'selected_2_3_recipe_spine_windows',
+    contribution = {'policy': 'reject_source_return_windows', 'scope': 'selected_spine_windows_ending_in_a_splitter',
         'checked_windows': 0, 'rejected_continuations': 0, 'unknown_windows': 0, 'required_overrides': 0,
         'cache_hits': 0, 'loaded_process_records': 0, 'matching_rows': 0, 'accounting_matching_rows': 0,
         'cases': 0, 'charged_work': 0,
@@ -574,12 +577,15 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
         def material_hint_for(rid):
             material_evidence['prepared_resource_lookups'] += 1
             tokens, basis = connection.execute('SELECT materials,material_basis FROM resources WHERE id=?', (rid,)).fetchone()
-            return frozenset(json.loads(tokens)), basis
+            form = None
+            if basis == 'opaque':
+                kind, _, prefix, _ = resource_role(rid)
+                form = kind, prefix
+            return frozenset(json.loads(tokens)), basis, form
 
         def material_for(rid):
             return material_hint_for(rid)[0]
 
-        source_materials = material_for(start_id)
         examined, reverse, checked_tiers = set(), {}, set()
         handle._examined = examined
         connection.execute('CREATE TEMP TABLE distance(resource_id TEXT PRIMARY KEY,depth INTEGER)')
@@ -623,10 +629,10 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                     examined.add(pid)
                 if not allowed(pid, tier, tier_status) or input_id in excluded:
                     continue
-                search['expansion_work'] += 1
-                if search['expansion_work'] > search['work_limit']:
+                if search['expansion_work'] >= search['work_limit']:
                     reasons.add('search_work_limit')
                     break
+                search['expansion_work'] += 1
                 if not dataset._terminal_edge_allowed(connection, input_id, rid, terminal_categories, search, reasons, prepared=True):
                     if 'search_work_limit' in reasons:
                         break
@@ -676,6 +682,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                 return _RECOVERY_WEIGHT
             return 0
 
+        @lru_cache(maxsize=None)
         def penalty(source, dest, position, pid):
             left, right = material_hint_for(source), material_hint_for(dest)
             discontinuity = material_comparison(left, right)
@@ -686,6 +693,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
             return (discontinuity + (2 if position else 0) + recovery_penalty(pid, source, dest)
                     + (machine_preference['weight'] if primitive_blast else 0))
 
+        source_materials = material_for(start_id)
         jobs = {}
         target_entries = predecessors(target_id)
         for pid, si, input_id, position in target_entries:
@@ -887,12 +895,15 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                 turns += 1
                 search['examined_states'] += 1
                 rejected = False
-                for size in (2, 3):
-                    if depth >= size:
-                        path = {'resource_ids': list(reversed(rr[-size-1:])), 'process_ids': list(reversed(pp[-size:]))}
-                        if (yield from source_return_window(path)):
-                            rejected = True
-                            break
+                # Every earlier splitter has already been read when expanding its state.
+                # Only assemble a longer ledger if the closing recipe can return this entry.
+                for size in range(2, depth + 1):
+                    if size > 3 and rr[-1] not in output_resources.get(pp[-size], ()):
+                        continue
+                    path = {'resource_ids': list(reversed(rr[-size-1:])), 'process_ids': list(reversed(pp[-size:]))}
+                    if (yield from source_return_window(path)):
+                        rejected = True
+                        break
                 if rejected:
                     contribution['rejected_continuations'] += 1
                     continue
@@ -903,12 +914,16 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                     if required <= set(rr):
                         return {'resource_ids': list(reversed(rr)), 'process_ids': list(reversed(pp))}
                     continue
-                # Only a final splitter can close the scoped proof. Other suffixes retain old dominance.
+                # Keep competing continuations distinct while the original source may
+                # still be returned. Preserve the immediate context of other splitters.
                 context = ()
-                if len(pp) >= 2 and splitter(pp[-2]):
-                    context = pp[-2:], rr[-3:]
-                elif pp and splitter(pp[-1]):
-                    context = pp[-1:], rr[-2:]
+                if pp:
+                    splitter(pp[-1])
+                    for index, pid in enumerate(pp):
+                        outputs = output_resources.get(pid, ())
+                        if len(outputs) >= 2 and (index >= depth - 2 or start_id in outputs):
+                            context = pp[index:], rr[index:]
+                            break
                 key = (rid, frozenset(required & set(rr)), frozenset(rr) if required else None,
                        context)
                 frontier = job['seen'].setdefault(key, [])
@@ -931,7 +946,10 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                         search['distance_pruned_states'] += 1
                         continue
                     if job.get('objective') == 'hops':
-                        next_score = depth + 1 + distances[nodes[input_id]]
+                        # Keep the minimum-hop bound primary. Among ties, prefer continuous
+                        # material transfers before a provisional path consumes the result slot.
+                        next_score = (depth + 1 + distances[nodes[input_id]],
+                                      score[1] + penalty(input_id, rid, position, pid))
                     else:
                         next_score = score + penalty(input_id, rid, position, pid)
                         # Material overlap guides ties before a branch spends its budget.
@@ -953,7 +971,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                     return None
             return None
 
-        reference = {'heap': [(distances[nodes[target_id]], 0, (target_id,), ())] if distances[nodes[target_id]] <= max_depth else [],
+        reference = {'heap': [((distances[nodes[target_id]], 0), 0, (target_id,), ())] if distances[nodes[target_id]] <= max_depth else [],
                      'seen': {}, 'objective': 'hops', 'cursors': {}}
         reference_path = None
         target_distance = distances[nodes[target_id]]
@@ -1136,7 +1154,9 @@ def path_details(dataset, paths, resources, processes, branches):
     details, categories, groups = [], {}, {}
     @lru_cache(maxsize=None)
     def material_hint_for(rid):
-        return material_tokens(resources[rid]), material_basis(resources[rid])
+        record = resources[rid]
+        association = (record.get('material_facts') or {}).get('association') or {}
+        return material_tokens(record), material_basis(record), (record['kind'], association.get('prefix'))
     with dataset._connect() as connection:
         def category_groups(rid):
             if rid not in categories:

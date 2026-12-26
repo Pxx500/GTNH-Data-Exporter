@@ -1074,8 +1074,13 @@ provenance, native machine execution or whether removing a window preserves
 every condition. It changes neither discovery nor path order and does not
 filter recipes. Empty annotations do not certify absence of material detours.
 
-Material search skips a sequence of two or three recipes when every supported,
-certain assignment returns at least as much of its entering resource as it
+Among equal minimum-hop candidates, material search uses the accumulated
+material score before resource IDs. Two opaque declarations with the same
+resource kind and prefix provide only uncertain evidence of a change in
+composition. Neither hint changes which recipes match.
+
+Material search checks sequences of two or more recipes up to the requested
+depth. It skips a sequence when every supported, certain assignment returns at least as much of its entering resource as it
 consumes, even if other ingredients produce a new output. The final recipe must
 declare that return. Unknown or incomplete accounting keeps the path eligible. A required
 resource inside the window also keeps it eligible. This policy does not prove

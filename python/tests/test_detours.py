@@ -49,6 +49,27 @@ class DetourTests(unittest.TestCase):
             intentional = dataset.trace_processes(**arguments, path_selection='material', required_resource_ids=['alloy'])
             self.assertEqual(intentional['paths'][0]['process_ids'], ['mix', 'split'])
 
+    def test_long_return_keeps_productive_suffix_and_respects_required_and_uncertain_cases(self):
+        for case in ('return', 'required', 'chance', 'net_cost'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                ids = ('start', 'i', 'j', 'k', 'm', 'n', 'finish')
+                steps = [process(a + b, [slot(choice(a))], [b]) for a, b in zip(ids, ids[1:])]
+                split = process('return', [slot(choice('m'))], ['finish', 'start'])
+                if case == 'chance':
+                    split['outputs'][1]['chance'] = {'numerator': 1, 'denominator': 2}
+                if case == 'net_cost':
+                    steps[0]['inputs'][0]['choices'][0]['amount'] = 2
+                dataset = Dataset.import_snapshot(snapshot(root / 'capture', resources=[resource(i) for i in ids],
+                    processes=[*steps, split]), root / 'index.sqlite')
+                result = dataset.trace_processes(start_id='start', target_id='finish', path_selection='material',
+                    required_resource_ids=['k'] if case == 'required' else [])
+                endings = {path['process_ids'][-1] for path in result['paths']}
+                self.assertIn('nfinish', endings)
+                self.assertEqual('return' in endings, case != 'return')
+                self.assertEqual(result['search']['material_contribution']['rejected_continuations'] > 0,
+                                 case == 'return')
+
     def test_material_guard_leaves_earlier_entry_returns_outside_its_final_splitter_scope(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
