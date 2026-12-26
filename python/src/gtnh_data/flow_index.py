@@ -605,10 +605,12 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
             return accepted
 
         def predecessors(rid, remaining=max_depth):
-            key = rid, remaining
-            if key in reverse:
+            # A wider query already validated all inputs reachable at a smaller
+            # depth. The caller still checks distance against its current spine.
+            cached = reverse.get(rid)
+            if cached is not None and cached[0] >= remaining:
                 search['prepared_lookup_hits'] += 1
-                return reverse[key]
+                return cached[1]
             entries = []
             rows = connection.execute('''SELECT DISTINCT o.process_id,i.slot,m.resource_id,o.position,p.tier,p.tier_status
                 FROM outputs o JOIN processes p ON p.id=o.process_id
@@ -638,7 +640,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                         break
                     continue
                 entries.append((pid, si, input_id, position))
-            reverse[key] = entries
+            reverse[rid] = remaining, entries
             return entries
 
         def recipe_family(pid):
@@ -700,13 +702,6 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
             key = pid, si
             job = jobs.setdefault(key, {'pid': pid, 'slot': si, 'candidates': set(), 'heap': [], 'seen': {}, 'cursors': {}})
             job['candidates'].add(input_id)
-            if distances[nodes[input_id]] + 1 > max_depth:
-                search['distance_pruned_states'] += 1
-                continue
-            score = penalty(input_id, target_id, position, pid)
-            heappush(job['heap'], (score, 1 + distances[nodes[input_id]], (target_id, input_id), (pid,)))
-            search['queued_states'] += 1
-            search['peak_queue'] = max(search['peak_queue'], len(job['heap']))
 
         handle._ordered = list(jobs.values())
         known_classes, settled_classes = set(), set()
@@ -723,6 +718,25 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                 job['class'] = ('unresolved', *key)
                 classes['unresolved_jobs'] += 1
         classes.update(known_classes=len(known_classes), target_jobs=len(jobs))
+
+        # Competing endpoints share either a requirement class or a limited
+        # set of result slots. Favor completion there, leaving independent
+        # branches free to improve their material score without a hop bias.
+        # Three units cover a secondary output and uncertain continuity.
+        distinct = len(known_classes) + classes['unresolved_jobs']
+        distance_weight = 3 if len(jobs) > min(max_paths, distinct) else 0
+        classes['remaining_hop_weight'] = distance_weight
+        for pid, si, input_id, position in target_entries:
+            if input_id == target_id:
+                continue
+            job = jobs[pid, si]
+            if distances[nodes[input_id]] + 1 > max_depth:
+                search['distance_pruned_states'] += 1
+                continue
+            score = penalty(input_id, target_id, position, pid) + distance_weight * distances[nodes[input_id]]
+            heappush(job['heap'], (score, 1 + distances[nodes[input_id]], (target_id, input_id), (pid,)))
+            search['queued_states'] += 1
+            search['peak_queue'] = max(search['peak_queue'], len(job['heap']))
 
         scope = max_depth
         reference_bounds = set()
@@ -952,6 +966,8 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                                       score[1] + penalty(input_id, rid, position, pid))
                     else:
                         next_score = score + penalty(input_id, rid, position, pid)
+                        # Replace the parent's estimate so it is counted only once.
+                        next_score += distance_weight * (distances[nodes[input_id]] - distances[nodes[rid]])
                         # Material overlap guides ties before a branch spends its budget.
                         next_score += 0 if material_for(input_id) & source_materials else 1
                     choices.append((next_score, depth + 1 + distances[nodes[input_id]], pid, input_id))
@@ -1004,10 +1020,15 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
         clear_job(reference)
 
         # A primitive furnace must not settle a shared ingredient class before its electric alternative.
-        ordered = sorted(jobs.values(), key=lambda job: (
-            not any(material_for(rid) & source_materials for rid in job['candidates']),
-            machine_order(job['pid']),
-            job['pid'], job['slot']))
+        def job_priority(job):
+            machine = machine_order(job['pid'])
+            disjoint = not any(material_for(rid) & source_materials for rid in job['candidates'])
+            if distance_weight:
+                nearest = min(distances[nodes[rid]] for rid in job['candidates'])
+                return machine, nearest, disjoint, job['pid'], job['slot']
+            return disjoint, machine, job['pid'], job['slot']
+
+        ordered = sorted(jobs.values(), key=job_priority)
 
         signatures, admitted, provisional = {}, set(), None
         handle._ordered = ordered
@@ -1096,36 +1117,42 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
             yield 'material'
 
         def class_round():
-            selected, available, picked = [], [], set()
+            selected, alternatives, picked = [], [], set()
             for job in ordered:
                 if not class_charge('scheduler_job_decisions'):
-                    return [], True
+                    return [], 0
                 cid = job['class']
                 if len(paths) >= max_paths and (provisional is None or cid not in signatures[provisional]['classes']):
                     continue
                 if not job['heap']:
                     continue
-                available.append(job)
-                if cid not in settled_classes and cid not in picked:
+                if cid in settled_classes:
+                    alternatives.append(job)
+                elif cid not in picked:
                     selected.append(job)
                     picked.add(cid)
             if selected:
                 classes['unrepresented_class_rounds'] += 1
-                return selected, True
-            classes['remaining_endpoint_rounds'] += 1
-            return available, False
+                # A difficult co-input must not starve other endpoint variants.
+                # Give it the first turn, then let already represented classes
+                # compete for open slots when distinct classes alone cannot fill them.
+                if len(paths) + len(selected) >= max_paths:
+                    return selected, len(selected)
+            if alternatives:
+                classes['remaining_endpoint_rounds'] += 1
+            return selected + alternatives, len(selected)
 
         while (any(job['heap'] for job in ordered) and (len(paths) < max_paths or provisional is not None)
                and not reasons & {'search_work_limit', 'search_state_limit'}):
-            selected, priority_round = class_round()
+            selected, priority_count = class_round()
             if not selected:
                 break
-            for job in selected:
+            for index, job in enumerate(selected):
                 if not class_charge('scheduled_turn_decisions'):
                     break
                 if len(paths) >= max_paths and (provisional is None or job['class'] not in signatures[provisional]['classes']):
                     continue
-                if priority_round and job['class'] in settled_classes:
+                if index < priority_count and job['class'] in settled_classes:
                     continue
                 classes['actual_job_turns'] += 1
                 if provisional is not None and job['class'] in signatures[provisional]['classes']:

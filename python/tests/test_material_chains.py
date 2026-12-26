@@ -29,6 +29,8 @@ class MaterialChainTests(unittest.TestCase):
         def trace(start, target):
             result = dataset.trace_processes(start_id=start, target_id=target, path_selection='material')
             self.assertTrue(result['paths'], (start, target))
+            self.assertNotIn('search_work_limit', result['limit_reasons'], (start, target))
+            self.assertNotIn('search_state_limit', result['limit_reasons'], (start, target))
             names = {r['id']: r['display_name'] for r in result['resources']}
             return [[names[rid] for rid in path['resource_ids']] for path in result['paths']]
 
@@ -50,3 +52,25 @@ class MaterialChainTests(unittest.TestCase):
         self.assertTrue({'Robot Arm (IV)', 'Volcanus Casing', 'Double Hastelloy-N Plate'}
                         <= {path[-2] for path in volcanus})
         self.assertIn('Iron Ingot', trace(item(5032), item(18032))[0])
+
+        naphtha = resolve('liquid_naphtha')
+        self.assertIn('Cracked Naphtha', trace(naphtha, resolve('ethylene'))[0][1])
+        self.assertIn('Ethylene', trace(naphtha, resolve('molten.plastic'))[0])
+        self.assertIn('Iron Ingot', trace(iron, item(17032))[0])
+        self.assertIn('Tungsten Trioxide Dust', trace(item(2910), resolve('molten.tungsten'))[0])
+
+        for source, product in [
+            ('ethylene', 'molten.plastic'), ('methane', 'hydrogen'), ('ammonia', 'nitricoxide'),
+            ('nitricoxide', 'nitrogendioxide'), ('nitrogendioxide', 'nitricacid'),
+            ('sulfurdioxide', 'sulfurtrioxide'), ('sulfurtrioxide', 'sulfuricacid'),
+            ('air', 'liquidair'), ('liquidair', 'nitrogen'), ('water', 'ic2distilledwater'), ('benzene', 'phenol'),
+        ]:
+            with self.subTest(source=source, product=product):
+                self.assertEqual(len(trace(resolve(source), resolve(product))[0]), 2)
+
+        for source, product in [
+            (5032, 6032), (6032, 7032), (7032, 2032), (17032, 22032), (23032, 28032),
+            (26032, 27032), (11305, 17305),
+        ]:
+            with self.subTest(source=source, product=product):
+                self.assertEqual(len(trace(item(source), item(product))[0]), 2)

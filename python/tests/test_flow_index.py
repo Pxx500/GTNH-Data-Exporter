@@ -166,6 +166,17 @@ class FlowIndexTests(unittest.TestCase):
             self.assertEqual(next(r for r in result['resources'] if r['id'] == 'start'), rows[0])
             self.assertEqual(result['search']['requirement_classes']['represented_classes'], 1)
 
+    def test_material_endpoints_do_not_revisit_the_target(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            rows = [material(rid, 'Metal') for rid in ('start', 'target')]
+            recipes = [process('make', [slot(choice('start'))], ['target']),
+                       process('recycle', [slot(choice('target'))], ['target'])]
+            root = Path(temporary)
+            dataset = Dataset.import_snapshot(snapshot(root / 'capture', resources=rows, processes=recipes),
+                                              root / 'index.sqlite')
+            result = dataset.trace_processes(start_id='start', target_id='target', path_selection='material')
+            self.assertEqual(result['paths'], [{'process_ids': ['make'], 'resource_ids': ['start', 'target']}])
+
     def test_material_improves_short_reference_in_same_class_with_one_result_slot(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
