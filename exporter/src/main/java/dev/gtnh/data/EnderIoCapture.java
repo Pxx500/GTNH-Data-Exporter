@@ -14,6 +14,11 @@ import crazypants.enderio.machine.alloy.AlloyRecipeManager;
 import crazypants.enderio.machine.alloy.VanillaSmeltingRecipe;
 import crazypants.enderio.machine.crusher.CrusherMachineRecipe;
 import crazypants.enderio.machine.crusher.CrusherRecipeManager;
+import crazypants.enderio.machine.enchanter.EnchanterRecipe;
+import crazypants.enderio.machine.enchanter.EnchanterRecipeManager;
+import crazypants.enderio.machine.slicensplice.SliceAndSpliceRecipeManager;
+import crazypants.enderio.machine.soul.ISoulBinderRecipe;
+import crazypants.enderio.machine.vat.VatRecipeManager;
 import crazypants.enderio.machine.recipe.BasicManyToOneRecipe;
 import crazypants.enderio.machine.recipe.IRecipe;
 import crazypants.enderio.machine.recipe.ManyToOneMachineRecipe;
@@ -41,10 +46,67 @@ final class EnderIoCapture {
             new ArrayList<>(CrusherRecipeManager.getInstance().getRecipes()), true, version);
         recipes("enderio:alloy_smelter", "Alloy Smelter", ModObject.blockAlloySmelter.unlocalisedName,
             new ArrayList<>(AlloyRecipeManager.getInstance().getRecipes()), false, version);
+        templates("enderio:vat", "Vat", "VatRecipeManager.getRecipes", VatRecipeManager.getInstance().getRecipes());
+        templates("enderio:slice_and_splice", "Slice and Splice", "SliceAndSpliceRecipeManager.getRecipes",
+            SliceAndSpliceRecipeManager.getInstance().getRecipes());
+        int enchantments = 0;
+        for (EnchanterRecipe recipe : EnchanterRecipeManager.getInstance().getRecipes()) {
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            ingredient(entry, recipe.getInput());
+            entry.conditions.addProperty("enchantment", recipe.getEnchantment().effectId);
+            entry.conditions.addProperty("cost_per_level", recipe.getCostPerLevel());
+            entry.conditions.addProperty("items_per_level", recipe.getItemsPerLevel());
+            entry.emit("enderio:enchanter", "Enchanter", "EnchanterRecipeManager.getRecipes", enchantments++);
+        }
+        capture.coverage("enderio:enchanter", "partial", enchantments, "Enchantment rules without level-dependent output books");
+        int souls = 0;
+        for (IMachineRecipe machine : MachineRecipeRegistry.instance.getRecipesForMachine(ModObject.blockSoulBinder.unlocalisedName).values()) {
+            if (!(machine instanceof ISoulBinderRecipe recipe)) continue;
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            entry.input("item", recipe.getInputStack());
+            entry.conditions.add("souls", capture.nativeValue(recipe.getSupportedSouls()));
+            entry.conditions.addProperty("total_rf", recipe.getEnergyRequired());
+            entry.conditions.addProperty("experience_levels", recipe.getExperienceLevelsRequired());
+            entry.conditions.addProperty("experience", recipe.getExperienceRequired());
+            entry.output(recipe.getOutputStack());
+            entry.emit("enderio:soul_binder", "Soul Binder", "MachineRecipeRegistry.getRecipesForMachine", souls++);
+        }
+        capture.coverage("enderio:soul_binder", "partial", souls, "Soul binder templates without vial transactions or dynamic NBT");
         capture.coverage("enderio.grinding_ball_variants", "unsupported", 0,
             "Only the no-grinding-ball Sag baseline is captured. Ball modifiers, wear and output repetition are not expanded");
         capture.coverage("enderio.alloy_vanilla_smelting", "unsupported", 0,
             "The display helper omits configured exclusions. Furnace mode and vanilla wrapper execution are not interpreted");
+    }
+
+    private void templates(String family, String label, String owner, List<? extends IRecipe> recipes) throws IOException {
+        int count = 0;
+        for (IRecipe recipe : recipes) {
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            entry.conditions.addProperty("total_rf", recipe.getEnergyRequired());
+            for (RecipeInput input : recipe.getInputs()) ingredient(entry, input);
+            JsonArray products = new JsonArray();
+            for (RecipeOutput output : recipe.getOutputs()) {
+                Object product = output.isFluid() ? output.getFluidOutput() : output.getOutput();
+                products.add(object("stack", capture.nativeValue(product), "threshold", output.getChance(),
+                    "experience", output.getExperiance()));
+                entry.output(product);
+            }
+            entry.conditions.add("native_products", products);
+            entry.emit(family, label, owner, count++);
+        }
+        capture.coverage(family, "partial", count, "Nominal stacks without machine multipliers, input predicates or tool wear");
+    }
+
+    private void ingredient(RecipeDeclaration entry, RecipeInput input) throws IOException {
+        if (input == null) {
+            entry.input("empty", null);
+            return;
+        }
+        Object value = input.isFluid() ? input.getFluidInput() :
+            input instanceof OreDictionaryRecipeInput ? input.getEquivelentInputs() : input.getInput();
+        JsonObject slot = entry.input("ingredient", value);
+        slot.addProperty("slot_number", input.getSlotNumber());
+        slot.addProperty("multiplier", input.getMulitplier());
     }
 
     static JsonObject sourceDeclaration(String version) {

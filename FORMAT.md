@@ -497,6 +497,33 @@ mean all recipes or all acquisition routes in the pack are understood.
 Dynamic recipe behavior, unresolved matching and other-mod acquisition must
 remain visible. High record counts are not evidence of complete semantics.
 
+## Catalog declarations and NEI displays
+
+Catalog declarations with unresolved machine behavior keep `inputs=[]`,
+`executable=null` and `conditions.dynamic_inputs` and `dynamic_output` set
+to `unresolved`. The literal slots in `conditions.native_inputs` preserve
+their order, origin and choices. A slot can be empty, for example in a
+shaped Fabricator pattern. A nominal output with a positive amount and
+a registered identity has `chance=null`. Invalid nominal stacks remain
+in `conditions.unresolved_products`. No quantity ledger follows from these
+declarations. Use declared input lookup to find literal choices.
+
+Families named `nei:<handler class>` have `conditions.scope=nei_display_only`.
+The exporter queries each selected crafting registration once. Repeated
+classes share a coverage record and retain separate views. Usage registrations
+do not cause another enumeration. Display ingredients carry coordinates and
+the NEI chance field. The declared result keeps all alternatives, and only
+a single unambiguous result stack can supply a nominal output. Other stacks
+stay in `display_other_stacks`. Tank icons may encode an amount in item NBT.
+Do not interpret the icon stack size as fluid volume.
+
+The fuel catalog keeps burn ticks. Bottler records its fluid tank choices,
+including zero display quantities. Gendustry Extractor retains its native
+`extractor_out` scalar. Custom renderer state, machine predicates, energy
+and random outcomes may be absent. Read the family's coverage entry for
+registration counts, display counts and failures. An empty query establishes
+only that the all-recipes view returned no rows.
+
 ## Independent NEI reference
 
 An opt-in paired capture adds `nei-reference/summary.json` and three gzip

@@ -186,6 +186,30 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(comparison.ComparisonError, 'complete'):
             comparison.inventory_coverage(directory, reference)
 
+    def test_catalog_views_require_artifact_and_matching_counts_without_read_failures(self):
+        directory, _ = self.inventory_fixture()
+        manifest = json.loads((directory / 'manifest.json').read_text())
+        mod = manifest['pack']['mods'][0]
+        name = 'codechicken.nei.recipe.FuelRecipeHandler'
+        family = 'nei:' + name
+        row = {'native_class': name, 'registration_key': 'fuel', 'hierarchy': [{'class': name,
+            'source': {'status': 'jar', 'basis': 'unique_class_resource', 'file': mod['source'],
+                       'sha256': mod['sha256'], 'owner_candidates': [mod]}}]}
+        profiles = comparison._catalog_profiles()
+
+        def status(count=1, display_count=1, failures=None):
+            families = {family: {'canonical_records': count, 'handler_registration_keys': []}}
+            domains = {family: [{'records': count, 'status': 'partial', 'details': {
+                'handler': name, 'display_count': display_count, 'failures': failures or []}}]}
+            return comparison._catalog_capture(row, profiles[name], manifest, families, domains)['status']
+
+        self.assertEqual(status(), 'display_only')
+        self.assertEqual(status(0, 0), 'empty_display')
+        self.assertEqual(status(display_count=2), 'capture_error')
+        self.assertEqual(status(failures=[{'index': 0}]), 'capture_error')
+        row['hierarchy'][0]['source']['sha256'] = '0' * 64
+        self.assertEqual(status(), 'unresolved')
+
     def test_inventory_lists_unbound_families_and_empty_gt_maps_and_fuel_is_not_furnace(self):
         directory, reference = self.inventory_fixture()
         manifest_path = directory / 'manifest.json'

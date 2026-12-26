@@ -210,6 +210,12 @@ Material presentation may reorder retained Cutter and Space Mining paths.
 Inspect `path_ordering` for the policy and permutation. Ordering does not
 change discovery, remove recipe inputs or establish the best route.
 
+Families beginning with `nei:` record crafting displays. Inspect
+`conditions.native_inputs`, `display_result` and `display_other_stacks`
+for alternatives or auxiliary stacks. A view can be a generated example.
+Do not count views as distinct machine recipes or add their outputs to a
+balance. A zero view count leaves native registry coverage unknown.
+
 Some captured catalogs are informational declarations. For example,
 `forestry:squeezer` retains static native ingredients and products with unresolved
 stateful matching. Inspect these with `find_processes` using the family or output,

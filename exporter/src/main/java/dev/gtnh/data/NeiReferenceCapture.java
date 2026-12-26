@@ -435,6 +435,13 @@ final class NeiReferenceCapture implements Closeable {
         return selectionFailure == null;
     }
 
+    static ICraftingHandler allRecipes(ICraftingHandler original) {
+        ICraftingHandler handler = original instanceof TemplateRecipeHandler
+            ? ((TemplateRecipeHandler) original).getAllRecipeHandler() : original.getRecipeHandler("all");
+        if (handler == null) throw new IllegalStateException("Native all-recipes query returned null");
+        return handler;
+    }
+
     private void handler(ICraftingHandler original, String key, String registration) throws IOException {
         LOG.info("NEI reference enumerates {} from {} ({})", key, registration, original.getClass().getName());
         JsonObject record = object("handler_key", key, "native_class", original.getClass().getName(),
@@ -450,9 +457,7 @@ final class NeiReferenceCapture implements Closeable {
                 record.addProperty("native_recipe_id", recipeId);
                 if (!"forestry.still".equals(recipeId)) throw new IllegalStateException("Unsupported native Still recipe ID");
             }
-            handler = original instanceof TemplateRecipeHandler
-                ? ((TemplateRecipeHandler) original).getAllRecipeHandler() : original.getRecipeHandler("all");
-            if (handler == null) throw new IllegalStateException("Native all-recipes query returned null");
+            handler = allRecipes(original);
             record.addProperty("queried_native_class", handler.getClass().getName());
             if (stillOnly && handler.getClass() != NEIHandlerStill.class) {
                 throw new IllegalStateException("Unsupported queried Still handler class");

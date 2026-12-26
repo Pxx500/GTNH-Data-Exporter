@@ -4,8 +4,9 @@ This module captures the running GTNH registries into the canonical format in
 [FORMAT.md](../FORMAT.md). It contains no images, query engine or user inventory
 capture. Opt-in autorun starts a unique isolated creative flat world, waits for
 FML load completion, server start, GT's completed first-world callbacks and an
-attached client world/player, then captures at ServerTick END with LOWEST
-priority. It exits only after publishing the manifest, or with exit code 2 on
+attached client world/player and the NEI item list. It reads native registries
+at ServerTick END with LOWEST priority, then reads selected NEI crafting
+catalogs on the client thread. It exits only after publishing the manifest, or with exit code 2 on
 capture failure.
 
 Mod versions are recorded as provenance and do not restrict capture.
@@ -52,12 +53,11 @@ new provenance field. See the exact field and limits in [FORMAT.md](../FORMAT.md
 
 Add `-PdataNeiReference=true` to the autorun invocation for a paired NEI
 validation reference. The equivalent JVM property is
-`gtnh.data.neiReference=true`. This mode waits for `NEIClientConfig.isLoaded()`
-and `ItemList.loadFinished` before the canonical server capture. It then
-captures the NEI reference on the client thread and publishes the canonical
-manifest after the reference summary. The existing bootstrap deadline covers
-NEI readiness. `gtnh.data.neiCaptureTimeoutSeconds`, default 180 seconds, bounds
-the paired capture and fails the process if a native query blocks.
+`gtnh.data.neiReference=true`. Every capture waits for `NEIClientConfig.isLoaded()`
+and `ItemList.loadFinished` within the bootstrap deadline. The reference
+option adds a separate client-side reference after the canonical catalogs
+and before manifest publication. `gtnh.data.neiCaptureTimeoutSeconds`,
+default 180 seconds, bounds the server and client capture phases together.
 
 The `nei-reference/` directory contains the paired reference and summary.
 It is separate from the canonical snapshot. A partial reference reports
@@ -65,21 +65,28 @@ It is separate from the canonical snapshot. A partial reference reports
 See [FORMAT.md](../FORMAT.md#independent-nei-reference) for the reference
 streams, comparison scope and limitations.
 
-For a source-coverage inventory without querying recipe views, use
+For a source inventory without a second enumeration of recipe views, use
 `--nei-reference inventory` with `scripts/export_full_pack.py`. Generate its
 report with `python scripts/compare_nei.py PATH_TO_SNAPSHOT --mode coverage
 --report exports/coverage.json --markdown exports/coverage.md`.
 
 ## Current coverage
 
+- Native declarations include Avaritia compression, Botania brewing, elven
+  trades and Pure Daisy, Forestry fabrication and smelting, fermentation
+  and moistening, and EnderIO enchanting, Vat, Slice and Splice and Soul Binder
+- Selected NEI crafting handlers supply display catalogs. See
+  [the catalog rules](src/main/resources/nei-catalogs.txt) and
+  [the declaration contract](../FORMAT.md#catalog-declarations-and-nei-displays)
+  for their scope and limitations
 - The live GT recipe-map catalog and all entries are visited, including fake,
   hidden and disabled recipes. Fake/disabled entries are non-executable
 - The real Assembly Line registry carries research as a structured condition
-- Avaritia 1.100 Extreme Crafting declarations are read from its separate
+- Avaritia Extreme Crafting declarations are read from its separate
   registry. Exact shaped and shapeless classes retain ingredient occurrences,
   grid shape, mirroring, quantities and matching predicates. Precedence,
   repair and container returns remain unresolved, so these records have
-  unknown executability. Other versions have explicit unsupported coverage
+  unknown executability
 - Exact GT shapeless recipes retain output-transformation evidence. A verified
   static output supports lookup while custom input validation remains unresolved
 - Native EnderIO Sag Mill no-ball and ordinary Alloy Smelter manager records

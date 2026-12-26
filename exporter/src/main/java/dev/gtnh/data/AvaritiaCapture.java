@@ -6,6 +6,8 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.relauncher.ReflectionHelper;
+import fox.spiteful.avaritia.crafting.CompressorManager;
+import fox.spiteful.avaritia.crafting.CompressorRecipe;
 import fox.spiteful.avaritia.crafting.ExtremeCraftingManager;
 import fox.spiteful.avaritia.crafting.ExtremeShapedOreRecipe;
 import fox.spiteful.avaritia.crafting.ExtremeShapedRecipe;
@@ -26,6 +28,15 @@ final class AvaritiaCapture {
     AvaritiaCapture(NativeCapture capture) { this.capture = capture; }
 
     void capture() throws IOException {
+        int compression = 0;
+        for (CompressorRecipe recipe : CompressorManager.getRecipes()) {
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            entry.input("ingredient", recipe.getIngredient());
+            entry.conditions.addProperty("cost", recipe.getCost());
+            entry.output(recipe.getOutput());
+            entry.emit("avaritia:compressor", "Neutronium Compressor", "CompressorManager.getRecipes", compression++);
+        }
+        capture.coverage("avaritia:compressor", "partial", compression, "Declared ingredients and costs. Native matching and accumulation are not simulated");
         String version = Loader.instance().getIndexedModList().get("Avaritia").getVersion();
         int index = 0;
         int interpreted = 0;

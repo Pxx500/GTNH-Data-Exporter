@@ -1,0 +1,157 @@
+# handler;mod id;source;evidence for non-view entries
+WayofTime.alchemicalWizardry.client.nei.NEIAlchemyRecipeHandler;AWWayofTime;views;
+WayofTime.alchemicalWizardry.client.nei.NEIAltarRecipeHandler;AWWayofTime;views;
+WayofTime.alchemicalWizardry.client.nei.NEIBindingRitualHandler;AWWayofTime;views;
+WayofTime.alchemicalWizardry.client.nei.NEIBloodOrbShapedHandler;AWWayofTime;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+WayofTime.alchemicalWizardry.client.nei.NEIBloodOrbShapelessHandler;AWWayofTime;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+WayofTime.alchemicalWizardry.client.nei.NEICalcinatorHandler;AWWayofTime;views;
+WayofTime.alchemicalWizardry.client.nei.NEIMeteorRecipeHandler;AWWayofTime;views;
+advsolar.client.nei.MTRecipeHandler;AdvancedSolarPanel;views;
+alkalus.main.nei.NEI_Handler_Cauldron;WitcheryExtras;views;
+alkalus.main.nei.NEI_Handler_Distillery;WitcheryExtras;views;
+alkalus.main.nei.NEI_Handler_Kettle;WitcheryExtras;views;
+alkalus.main.nei.NEI_Handler_Oven;WitcheryExtras;views;
+alkalus.main.nei.NEI_Handler_SpinningWheel;WitcheryExtras;views;
+appeng.integration.modules.NEIHelpers.NEIAEShapedRecipeHandler;appliedenergistics2;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+appeng.integration.modules.NEIHelpers.NEIAEShapelessRecipeHandler;appliedenergistics2;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+appeng.integration.modules.NEIHelpers.NEICellViewHandler;appliedenergistics2;informational;IStorageCell contents
+appeng.integration.modules.NEIHelpers.NEIFacadeRecipeHandler;appliedenergistics2;views;
+appeng.integration.modules.NEIHelpers.NEIInscriberRecipeHandler;appliedenergistics2;views;
+appeng.integration.modules.NEIHelpers.NEIPatternViewHandler;appliedenergistics2;informational;ICraftingPatternItem encoded pattern contents
+appeng.integration.modules.NEIHelpers.NEIWorldCraftingHandler;appliedenergistics2;views;
+binnie.extratrees.nei.NEIHandlerLumbermill;BinnieCore;views;
+binnie.genetics.nei.AcclimatiserRecipeHandler;BinnieCore;views;
+binnie.genetics.nei.AnalyserRecipeHandler;BinnieCore;views;
+binnie.genetics.nei.DatabaseRecipeHandler;BinnieCore;views;
+binnie.genetics.nei.GenepoolRecipeHandler;BinnieCore;views;
+binnie.genetics.nei.IncubatorRecipeHandler;BinnieCore;views;
+binnie.genetics.nei.InoculatorRecipeHandler;BinnieCore;views;
+binnie.genetics.nei.IsolatorRecipeHandler;BinnieCore;views;
+binnie.genetics.nei.PolymeriserRecipeHandler;BinnieCore;views;
+binnie.genetics.nei.SequencerRecipeHandler;BinnieCore;views;
+binnie.genetics.nei.SplicerRecipeHandler;BinnieCore;views;
+blockrenderer6343.integration.gregtech.GTNEIMultiblockHandler;blockrenderer6343;informational;Multiblock structure rendering
+blockrenderer6343.integration.structurelib.StructureCompatNEIHandler;blockrenderer6343;informational;IMultiblockInfoContainer.MULTIBLOCK_MAP
+bq_standard.integration.nei.QuestRecipeHandler;betterquesting;informational;Quest book navigation
+buildcraft.compat.nei.RecipeHandlerAssemblyTable;BuildCraft|Compat;views;
+buildcraft.compat.nei.RecipeHandlerIntegrationTable;BuildCraft|Compat;views;
+buildcraft.compat.nei.RecipeHandlerRefinery;BuildCraft|Compat;views;
+codechicken.nei.recipe.BrewingRecipeHandler;NotEnoughItems;views;
+codechicken.nei.recipe.FireworkRecipeHandler;NotEnoughItems;out_of_scope;Generated RecipeFireworks examples
+codechicken.nei.recipe.FuelRecipeHandler;NotEnoughItems;views;
+codechicken.nei.recipe.RepairRecipeHandler;NotEnoughItems;out_of_scope;Generated ItemList repair examples
+com.brandon3055.draconicevolution.integration.nei.ReactorNEIHandler;DraconicEvolution;out_of_scope;CachedReactorRecipe constructs a fixed Chaos Shard illustration with block, ingot or nugget inputs, without a reactor yield model
+com.bymarcin.openglasses.integration.nei.recipe.RecipeHandlerOpenGlassesChatBoxUpgrade;openglasses;views;
+com.creativemd.creativecore.api.nei.NEIRecipeInfoHandler;creativecore;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+com.cubefury.vendingmachine.integration.nei.NeiRecipeHandler;vendingmachine;out_of_scope;Server-specific vending machine trade cache
+com.github.dcysteine.neicustomdiagram.api.diagram.AdaptiveWidthDiagramGroup;neicustomdiagram;informational;Adaptive diagram pages
+com.github.dcysteine.neicustomdiagram.api.diagram.CustomDiagramGroup;neicustomdiagram;informational;DiagramGroup.matchDiagrams pages
+com.github.dcysteine.neicustomdiagram.api.diagram.DiagramGroup;neicustomdiagram;informational;DiagramGroupInfo pages
+com.gtnewhorizon.cropsnh.compatibility.NEI.NEICropsNHAlternateSeedHandler;cropsnh;views;
+com.gtnewhorizon.cropsnh.compatibility.NEI.NEICropsNHCropHandler;cropsnh;views;
+com.gtnewhorizon.cropsnh.compatibility.NEI.NEICropsNHCropstickBreedingHandler;cropsnh;views;
+com.gtnewhorizon.cropsnh.compatibility.NEI.NEICropsNHMutationPoolHandler;cropsnh;views;
+com.gtnewhorizons.aspectrecipeindex.nei.AlchemyRecipeHandler;aspectrecipeindex;views;
+com.gtnewhorizons.aspectrecipeindex.nei.AspectCombinationHandler;aspectrecipeindex;informational;Aspect.aspects combinations
+com.gtnewhorizons.aspectrecipeindex.nei.InfusionRecipeHandler;aspectrecipeindex;views;
+com.gtnewhorizons.aspectrecipeindex.nei.ItemsContainingAspectHandler;aspectrecipeindex;informational;ScanManager and ThaumcraftCraftingManager object tags
+com.gtnewhorizons.aspectrecipeindex.nei.arcaneworkbench.ShapedArcaneRecipeHandler;aspectrecipeindex;views;
+com.gtnewhorizons.aspectrecipeindex.nei.arcaneworkbench.ShapelessArcaneRecipeHandler;aspectrecipeindex;views;
+com.gtnewhorizons.aspectrecipeindex.nei.arcaneworkbench.WandRecipeHandler;aspectrecipeindex;views;
+com.kuba6000.mobsinfo.nei.MobHandlerFishing;mobsinfo;views;
+com.kuba6000.mobsinfo.nei.MobHandlerInfernal;mobsinfo;views;
+com.kuba6000.mobsinfo.nei.MobHandler;mobsinfo;views;
+com.kuba6000.mobsinfo.nei.VillagerTradesHandler;mobsinfo;views;
+com.pam.harvestcraft.AnimalTrapRecipeHandler;harvestcraft;views;
+com.pam.harvestcraft.FishTrapRecipeHandler;harvestcraft;views;
+com.pam.harvestcraft.GardenRecipeHandler;harvestcraft;views;
+com.recursive_pineapple.matter_manipulator.client.nei.UpdateRecipeNEIHandler;matter-manipulator;views;
+com.rwtema.extrautils.nei.EnderConstructorHandler;ExtraUtilities;views;
+com.rwtema.extrautils.nei.FMPMicroBlocksHandler;ExtraUtilities;views;
+com.rwtema.extrautils.nei.InfoHandler;ExtraUtilities;informational;ModContainer metadata
+com.rwtema.extrautils.nei.MicroBlocksHandler;ExtraUtilities;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+com.rwtema.extrautils.nei.SoulHandler;ExtraUtilities;views;
+de.katzenpapst.amunra.nei.recipehandler.ARCircuitFab;GalacticraftAmunRa;views;
+de.katzenpapst.amunra.nei.recipehandler.ARNasaWorkbenchShuttle;GalacticraftAmunRa;views;
+dev.rndmorris.salisarcana.common.compat.nei.WandCapSubstitutionHandler;salisarcana;views;
+dev.rndmorris.salisarcana.common.compat.nei.WandCoreSubstitutionHandler;salisarcana;views;
+eu.usrv.enhancedlootbags.integration.nei.LootBagRecipeHandler;enhancedlootbags;views;
+flaxbeard.thaumicexploration.integration.nei.ReplicatorHandler;ThaumicExploration;views;
+forestry.factory.recipes.nei.NEIHandlerBottler;Forestry;views;
+galaxyspace.core.nei.AssemblyMachineRecipeHandler;GalaxySpace;views;
+galaxyspace.core.nei.RocketRecipeHandler;GalaxySpace;views;
+ganymedes01.etfuturum.compat.nei.BannerPatternHandler;etfuturum;views;
+ganymedes01.etfuturum.compat.nei.BlastFurnaceRecipeHandler;etfuturum;views;
+ganymedes01.etfuturum.compat.nei.SmokerRecipeHandler;etfuturum;views;
+gcewing.projectblue.nei.NEIRecipeHandler;ProjectBlue;views;
+gregtech.nei.GTNEIImprintHandler;gregtech;views;
+gregtech.nei.GTNEIMacerationStackConversion;gregtech;views;
+gtPlusPlus.nei.DecayableRecipeHandler;gregtech;views;
+gtneioreplugin.plugin.gregtech5.PluginGT5SmallOreStat;gregtech;out_of_scope;GT5OreSmallHelper.SMALL_ORE_LIST statistics
+gtneioreplugin.plugin.gregtech5.PluginGT5UndergroundFluid;gregtech;out_of_scope;GT5UndergroundFluidHelper display statistics
+gtneioreplugin.plugin.gregtech5.PluginGT5VeinStat;gregtech;out_of_scope;GT5 ore statistics rather than active generator rules
+gtnhintergalactic.nei.GasSiphonRecipeHandler;gregtech;views;
+gtnhintergalactic.nei.SpacePumpModuleRecipeHandler;gregtech;gtnhintergalactic:space_pumping;SpacePumpingRecipes.RECIPES
+hellfirepvp.beebetteratbees.client.gui.BBABGuiRecipeTreeHandler;beebetteratbees;informational;IBeeRoot mutation tree navigation
+ic2.neiIntegration.core.recipehandler.AdvRecipeHandler;IC2;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+ic2.neiIntegration.core.recipehandler.AdvShapelessRecipeHandler;IC2;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+ic2.neiIntegration.core.recipehandler.BlastFurnaceRecipeHandler;IC2;views;
+ic2.neiIntegration.core.recipehandler.BlockCutterRecipeHandler;IC2;views;
+ic2.neiIntegration.core.recipehandler.CentrifugeRecipeHandler;IC2;views;
+ic2.neiIntegration.core.recipehandler.CompressorRecipeHandler;IC2;views;
+ic2.neiIntegration.core.recipehandler.ExtractorRecipeHandler;IC2;views;
+ic2.neiIntegration.core.recipehandler.FluidCannerRecipeHandler;IC2;views;
+ic2.neiIntegration.core.recipehandler.LatheRecipeHandler;IC2;views;
+ic2.neiIntegration.core.recipehandler.MaceratorRecipeHandler;IC2;views;
+ic2.neiIntegration.core.recipehandler.MetalFormerRecipeHandlerCutting;IC2;views;
+ic2.neiIntegration.core.recipehandler.MetalFormerRecipeHandlerExtruding;IC2;views;
+ic2.neiIntegration.core.recipehandler.MetalFormerRecipeHandlerRolling;IC2;views;
+ic2.neiIntegration.core.recipehandler.OreWashingRecipeHandler;IC2;views;
+ic2.neiIntegration.core.recipehandler.ScrapboxRecipeHandler;IC2;views;
+ic2.neiIntegration.core.recipehandler.SolidCannerRecipeHandler;IC2;views;
+li.cil.oc.integration.nei.CallbackDocHandler;OpenComputers;informational;Callbacks.fromClass documentation
+li.cil.oc.integration.nei.ManualUsageHandler;OpenComputers;informational;Manual.openFor navigation
+logisticspipes.nei.NEISolderingStationRecipeManager;LogisticsPipes;views;
+lumien.randomthings.Handler.ModCompability.NEI.ImbuingStationRecipeHandler;RandomThings;views;
+micdoodle8.mods.galacticraft.core.nei.BuggyRecipeHandler;GalacticraftCore;views;
+micdoodle8.mods.galacticraft.core.nei.CircuitFabricatorRecipeHandler;GalacticraftCore;views;
+micdoodle8.mods.galacticraft.core.nei.RefineryRecipeHandler;GalacticraftCore;views;
+micdoodle8.mods.galacticraft.planets.asteroids.nei.AstroMinerRecipeHandler;GalacticraftCore;views;
+micdoodle8.mods.galacticraft.planets.mars.nei.CargoRocketRecipeHandler;GalacticraftCore;views;
+mrtjp.projectred.core.libmc.recipe.PRShapedRecipeHandler;ProjRed|Core;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+mrtjp.projectred.core.libmc.recipe.PRShapelessRecipeHandler;ProjRed|Core;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+net.bdew.gendustry.nei.ExtractorHandler;gendustry;views;
+net.bdew.gendustry.nei.ImprinterHandler;gendustry;views;
+net.bdew.gendustry.nei.LiquifierHandler;gendustry;views;
+net.bdew.gendustry.nei.MutagenProducerHandler;gendustry;views;
+net.bdew.gendustry.nei.MutatronHandler;gendustry;views;
+net.bdew.gendustry.nei.ReplicatorHandler;gendustry;views;
+net.bdew.gendustry.nei.SamplerHandler;gendustry;views;
+net.bdew.gendustry.nei.TemplateCraftingHandler;gendustry;views;
+net.bdew.gendustry.nei.TransposerHandler;gendustry;views;
+net.bdew.neiaddons.botany.flowers.FlowerBreedingHandler;NEIAddons;views;
+net.bdew.neiaddons.forestry.bees.BeeBreedingHandler;NEIAddons;views;
+net.bdew.neiaddons.forestry.bees.BeeProduceHandler;NEIAddons;views;
+net.bdew.neiaddons.forestry.butterflies.ButterflyBreedingHandler;NEIAddons;views;
+net.bdew.neiaddons.forestry.trees.TreeBreedingHandler;NEIAddons;views;
+net.bdew.neiaddons.forestry.trees.TreeProduceHandler;NEIAddons;views;
+net.p455w0rd.wirelesscraftingterminal.integration.modules.NEIHelpers.NEIAEShapedRecipeHandler;ae2wct;minecraft:crafting;CraftingManager.getRecipeList subset, display variants not evaluated
+tconstruct.plugins.nei.RecipeHandlerAlloying;TConstruct;views;
+tconstruct.plugins.nei.RecipeHandlerCastingBasin;TConstruct;views;
+tconstruct.plugins.nei.RecipeHandlerCastingTable;TConstruct;views;
+tconstruct.plugins.nei.RecipeHandlerDryingRack;TConstruct;views;
+tconstruct.plugins.nei.RecipeHandlerMelting;TConstruct;views;
+tconstruct.plugins.nei.RecipeHandlerToolMaterials;TConstruct;informational;ToolMaterial properties
+team.chisel.compat.nei.RecipeHandlerChisel;chisel;views;
+thaumic.tinkerer.client.nei.NEIInfusedSeedRecipeHandler;ThaumicTinkerer;views;
+thaumic.tinkerer.client.nei.NEINecromancyHandler;ThaumicTinkerer;views;
+tonius.neiintegration.mods.mcforge.RecipeHandlerFluidRegistry;neiintegration;informational;Forge fluid registry browser
+tonius.neiintegration.mods.mcforge.RecipeHandlerOreDictionary;neiintegration;informational;Ore Dictionary browser
+tonius.neiintegration.mods.railcraft.RecipeHandlerBlastFurnace;neiintegration;views;
+tonius.neiintegration.mods.railcraft.RecipeHandlerCokeOven;neiintegration;views;
+tonius.neiintegration.mods.railcraft.RecipeHandlerRockCrusher;neiintegration;views;
+tonius.neiintegration.mods.railcraft.RecipeHandlerRollingMachineShaped;neiintegration;views;
+tonius.neiintegration.mods.railcraft.RecipeHandlerRollingMachineShapeless;neiintegration;views;
+vazkii.botania.client.integration.nei.recipe.RecipeHandlerFloatingFlowers;Botania;out_of_scope;Query-specific floating flower NBT variants
+witchinggadgets.client.nei.NEIInfernalBlastfurnaceHandler;WitchingGadgets;views;
+witchinggadgets.client.nei.NEISpinningWheelHandler;WitchingGadgets;views;

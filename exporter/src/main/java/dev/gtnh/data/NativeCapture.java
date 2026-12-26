@@ -102,6 +102,9 @@ final class NativeCapture {
         new BotaniaCapture(this).capture();
         new WorldgenCapture(this, writer).capture();
         spacePumping();
+    }
+
+    void finishCoverage() throws IOException {
         coverage("resources", "partial", writer.count("resources"),
             "Resources referenced by captured recipes, ore groups and acquisition definitions. Not an exhaustive NEI item catalog");
         coverage("resource.material_facts", "partial", writer.count("resources"),
@@ -109,7 +112,7 @@ final class NativeCapture {
         coverage("recipe-semantics", "partial", writer.count("processes"),
             "Dynamic native matching, machine-specific metadata and custom crafting remain unresolved. Uninterpreted metadata: " + unknownMetadata);
         coverage("other-mod-recipes", "unsupported", 0,
-            "Other non-GT machine recipes beyond bounded EnderIO, Forestry Centrifuge and static Squeezer/Carpenter/Still declarations, Botania Mana Infusion/Runic Altar and Petal Apothecary declarations, Avaritia Extreme Crafting declarations, and Space Pumping catalog adapters remain unsupported");
+            "Mechanics outside the listed source catalogs are not interpreted. NEI displays do not establish native execution");
         coverage("other-acquisition", "unsupported", 0,
             "Mob drops, trades, other-mod worldgen, mining distributions beyond the captured GT small-ore baseline rules, and saved deposits are not captured");
     }
@@ -675,7 +678,7 @@ final class NativeCapture {
         coverage("minecraft.smelting", "partial", count, "Live smelting registry. Fuel/time owned by furnace implementations");
     }
 
-    private JsonElement nativeValue(Object value) throws IOException {
+    JsonElement nativeValue(Object value) throws IOException {
         if (value instanceof EyeOfHarmonyRecipe) return eyeOfHarmonyDeclaration((EyeOfHarmonyRecipe) value);
         if (value != null && value.getClass() == Sievert.class) {
             Sievert sievert = (Sievert) value;

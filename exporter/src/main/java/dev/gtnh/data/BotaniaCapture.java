@@ -18,6 +18,9 @@ import net.minecraft.item.ItemStack;
 import net.minecraftforge.oredict.OreDictionary;
 import vazkii.botania.api.BotaniaAPI;
 import vazkii.botania.api.item.IManaDissolvable;
+import vazkii.botania.api.recipe.RecipeBrew;
+import vazkii.botania.api.recipe.RecipeElvenTrade;
+import vazkii.botania.api.recipe.RecipePureDaisy;
 import vazkii.botania.api.recipe.RecipeManaInfusion;
 import vazkii.botania.api.recipe.RecipePetals;
 import vazkii.botania.api.recipe.RecipeRuneAltar;
@@ -94,8 +97,36 @@ final class BotaniaCapture {
                 "unresolved_output_records", unresolvedOutputs, "capture_errors", errors));
         captureRunicAltar(version);
         capturePetalApothecary(version);
-        capture.coverage("botania.other_recipes", "unsupported", 0,
-            "Only native Mana Infusion, bounded Runic Altar and declaration-only Petal Apothecary catalogs are captured");
+        additionalCatalogs();
+    }
+
+    private void additionalCatalogs() throws IOException {
+        int trades = 0;
+        for (RecipeElvenTrade recipe : BotaniaAPI.elvenTradeRecipes) {
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            for (Object input : recipe.getInputs()) entry.input("offering", input);
+            entry.output(recipe.getOutput());
+            entry.emit("botania:elven_trade", "Elven Trade", "BotaniaAPI.elvenTradeRecipes", trades++);
+        }
+        capture.coverage("botania:elven_trade", "partial", trades, "Offerings and products without portal state or mana cost");
+        int brews = 0;
+        for (RecipeBrew recipe : BotaniaAPI.brewRecipes) {
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            for (Object input : recipe.getInputs()) entry.input("ingredient", input);
+            entry.conditions.addProperty("brew_key", recipe.getBrew().getKey());
+            entry.conditions.addProperty("mana", recipe.getManaUsage());
+            entry.emit("botania:brewery", "Botanical Brewery", "BotaniaAPI.brewRecipes", brews++);
+        }
+        capture.coverage("botania:brewery", "partial", brews, "Brew identity and base mana. Product stack depends on the vessel");
+        int conversions = 0;
+        for (RecipePureDaisy recipe : BotaniaAPI.pureDaisyRecipes) {
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            entry.input("world_block", recipe.getInput());
+            entry.conditions.addProperty("output_block", Block.blockRegistry.getNameForObject(recipe.getOutput()));
+            entry.conditions.addProperty("output_meta", recipe.getOutputMeta());
+            entry.emit("botania:pure_daisy", "Pure Daisy", "BotaniaAPI.pureDaisyRecipes", conversions++);
+        }
+        capture.coverage("botania:pure_daisy", "partial", conversions, "World block replacements without item drops or world predicates");
     }
 
     private JsonObject output(ItemStack output, boolean known, JsonObject conditions) throws IOException {

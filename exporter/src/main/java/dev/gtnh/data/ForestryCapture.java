@@ -15,6 +15,10 @@ import forestry.api.recipes.ICarpenterRecipe;
 import forestry.api.recipes.IDescriptiveRecipe;
 import forestry.api.recipes.ISqueezerManager;
 import forestry.api.recipes.ISqueezerRecipe;
+import forestry.api.recipes.IFabricatorRecipe;
+import forestry.api.recipes.IFabricatorSmeltingRecipe;
+import forestry.api.recipes.IFermenterRecipe;
+import forestry.api.recipes.IMoistenerRecipe;
 import forestry.api.recipes.IStillManager;
 import forestry.api.recipes.IStillRecipe;
 import forestry.api.recipes.RecipeManagers;
@@ -47,8 +51,55 @@ final class ForestryCapture {
         squeezer();
         carpenter();
         still();
+        fabricator();
+        int fermentation = 0;
+        for (IFermenterRecipe recipe : RecipeManagers.fermenterManager.recipes()) {
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            entry.input("resource", recipe.getResource());
+            entry.input("fluid", recipe.getFluidResource());
+            entry.conditions.addProperty("fermentation_value", recipe.getFermentationValue());
+            entry.conditions.addProperty("modifier", recipe.getModifier());
+            entry.conditions.addProperty("output_fluid", FluidRegistry.getFluidName(recipe.getOutput()));
+            entry.emit("forestry:fermenter", "Fermenter", "RecipeManagers.fermenterManager.recipes", fermentation++);
+        }
+        capture.coverage("forestry:fermenter", "partial", fermentation,
+            "Output fluid identity only. Volume depends on fuel and processing cycles");
+        int moistening = 0;
+        for (IMoistenerRecipe recipe : RecipeManagers.moistenerManager.recipes()) {
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            entry.input("resource", recipe.getResource());
+            entry.conditions.addProperty("time_per_item", recipe.getTimePerItem());
+            entry.output(recipe.getProduct());
+            entry.emit("forestry:moistener", "Moistener", "RecipeManagers.moistenerManager.recipes", moistening++);
+        }
+        capture.coverage("forestry:moistener", "partial", moistening, "Native templates without machine environment or fuel");
         capture.coverage("forestry.other_factories", "unsupported", 0,
-            "Only the native Centrifuge catalog and static Squeezer, Carpenter and Still declarations are captured");
+            "Additional container variants and unlisted factory operations remain outside native capture");
+    }
+
+    private void fabricator() throws IOException {
+        int count = 0;
+        for (IFabricatorRecipe recipe : RecipeManagers.fabricatorManager.recipes()) {
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            entry.conditions.addProperty("width", recipe.getWidth());
+            entry.conditions.addProperty("height", recipe.getHeight());
+            entry.conditions.addProperty("preserves_nbt", recipe.preservesNbt());
+            for (Object cell : recipe.getIngredients()) entry.input("pattern_cell", cell);
+            entry.input("liquid", recipe.getLiquid());
+            entry.input("plan", recipe.getPlan());
+            entry.output(recipe.getRecipeOutput());
+            entry.emit("forestry:fabricator", "Thermionic Fabricator", "RecipeManagers.fabricatorManager.recipes", count++);
+        }
+        capture.coverage("forestry:fabricator", "partial", count, "Declared grid, liquid and plan without inventory-dependent crafting");
+        int smelting = 0;
+        for (IFabricatorSmeltingRecipe recipe : RecipeManagers.fabricatorSmeltingManager.recipes()) {
+            RecipeDeclaration entry = new RecipeDeclaration(capture, recipe);
+            entry.input("resource", recipe.getResource());
+            entry.conditions.addProperty("melting_point", recipe.getMeltingPoint());
+            entry.output(recipe.getProduct());
+            entry.emit("forestry:fabricator_smelting", "Fabricator Smelting", "RecipeManagers.fabricatorSmeltingManager.recipes", smelting++);
+        }
+        capture.coverage("forestry:fabricator_smelting", "partial", smelting, "Melting templates without heat simulation");
     }
 
     private void centrifuge() throws IOException {

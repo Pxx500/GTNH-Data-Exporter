@@ -939,29 +939,83 @@ INVENTORY_PARTIAL = {
     'crazypants.enderio.nei.AlloySmelterRecipeHandler': ('enderio.alloy_vanilla_smelting', 'Handler unions configured alloy recipes with the unbound vanilla smelting helper'),
 }
 INVENTORY_OTHER_SOURCES = {
-    'codechicken.nei.recipe.BrewingRecipeHandler': ('NotEnoughItems', 'adapter_missing', 'other-mod-recipes', 'Native brewing display has no captured brewing source adapter'),
-    'codechicken.nei.recipe.FuelRecipeHandler': ('NotEnoughItems', 'adapter_missing', None, 'Furnace fuel/burn-time catalog, not the inherited furnace recipe source'),
     'codechicken.nei.recipe.InformationHandler': ('NotEnoughItems', 'informational', None, 'Information pages, not material recipe declarations'),
     'codechicken.nei.recipe.ProfilerRecipeHandler': ('NotEnoughItems', 'informational', None, 'NEI profiling instrumentation'),
-    'codechicken.nei.recipe.FireworkRecipeHandler': ('NotEnoughItems', 'unresolved', 'minecraft.crafting', 'Generated RecipeFireworks examples, not a static registry-equivalence proof'),
-    'codechicken.nei.recipe.RepairRecipeHandler': ('NotEnoughItems', 'unresolved', 'minecraft.crafting', 'Generated ItemList repair examples, not static registered producers'),
-    'fox.spiteful.avaritia.compat.nei.CompressionHandler': ('Avaritia', 'adapter_missing', 'other-mod-recipes', 'CompressorManager.getRecipes has no native capture adapter'),
     'vazkii.botania.client.integration.nei.recipe.RecipeHandlerLexicaBotania': ('Botania', 'informational', None, 'BotaniaAPI.getAllEntries/getDisplayedRecipes information pages'),
-    'vazkii.botania.client.integration.nei.recipe.RecipeHandlerFloatingFlowers': ('Botania', 'unresolved', 'botania.other_recipes', 'Query-generated NBT flower examples, not a mana or petal registry binding'),
 }
-for _handler, _owner, _domain, _proof in (
-        ('vazkii.botania.client.integration.nei.recipe.RecipeHandlerElvenTrade', 'Botania', 'botania.other_recipes', 'BotaniaAPI.elvenTradeRecipes'),
-        ('vazkii.botania.client.integration.nei.recipe.RecipeHandlerBrewery', 'Botania', 'botania.other_recipes', 'BotaniaAPI.brewRecipes'),
-        ('vazkii.botania.client.integration.nei.recipe.RecipeHandlerPureDaisy', 'Botania', 'botania.other_recipes', 'BotaniaAPI.pureDaisyRecipes'),
-        ('forestry.factory.recipes.nei.NEIHandlerBottler', 'Forestry', 'forestry.other_factories', 'Native Bottler display recipe list'),
-        ('forestry.factory.recipes.nei.NEIHandlerFabricator', 'Forestry', 'forestry.other_factories', 'RecipeManagers.fabricatorManager and FabricatorSmeltingRecipeManager'),
-        ('forestry.factory.recipes.nei.NEIHandlerFermenter', 'Forestry', 'forestry.other_factories', 'RecipeManagers.fermenterManager'),
-        ('forestry.factory.recipes.nei.NEIHandlerMoistener', 'Forestry', 'forestry.other_factories', 'RecipeManagers.moistenerManager'),
-        ('crazypants.enderio.nei.VatRecipeHandler', 'EnderIO', 'other-mod-recipes', 'VatRecipeManager'),
-        ('crazypants.enderio.nei.EnchanterRecipeHandler', 'EnderIO', 'other-mod-recipes', 'EnchanterRecipeManager'),
-        ('crazypants.enderio.nei.SliceAndSpliceRecipeHandler', 'EnderIO', 'other-mod-recipes', 'SliceAndSpliceRecipeManager'),
-        ('crazypants.enderio.nei.SoulBinderRecipeHandler', 'EnderIO', 'other-mod-recipes', 'Soul Binder MachineRecipeRegistry')):
-    INVENTORY_OTHER_SOURCES[_handler] = (_owner, 'adapter_missing', _domain, _proof + ' has no native capture adapter')
+NATIVE_CATALOGS = {
+    'fox.spiteful.avaritia.compat.nei.CompressionHandler': ('Avaritia', 'avaritia:compressor', 'CompressorManager.getRecipes'),
+    'vazkii.botania.client.integration.nei.recipe.RecipeHandlerElvenTrade': ('Botania', 'botania:elven_trade', 'BotaniaAPI.elvenTradeRecipes'),
+    'vazkii.botania.client.integration.nei.recipe.RecipeHandlerBrewery': ('Botania', 'botania:brewery', 'BotaniaAPI.brewRecipes'),
+    'vazkii.botania.client.integration.nei.recipe.RecipeHandlerPureDaisy': ('Botania', 'botania:pure_daisy', 'BotaniaAPI.pureDaisyRecipes'),
+    'forestry.factory.recipes.nei.NEIHandlerFabricator': ('Forestry', 'forestry:fabricator', 'RecipeManagers.fabricatorManager.recipes'),
+    'forestry.factory.recipes.nei.NEIHandlerFermenter': ('Forestry', 'forestry:fermenter', 'RecipeManagers.fermenterManager.recipes'),
+    'forestry.factory.recipes.nei.NEIHandlerMoistener': ('Forestry', 'forestry:moistener', 'RecipeManagers.moistenerManager.recipes'),
+    'crazypants.enderio.nei.VatRecipeHandler': ('EnderIO', 'enderio:vat', 'VatRecipeManager.getRecipes'),
+    'crazypants.enderio.nei.EnchanterRecipeHandler': ('EnderIO', 'enderio:enchanter', 'EnchanterRecipeManager.getRecipes'),
+    'crazypants.enderio.nei.SliceAndSpliceRecipeHandler': ('EnderIO', 'enderio:slice_and_splice', 'SliceAndSpliceRecipeManager.getRecipes'),
+    'crazypants.enderio.nei.SoulBinderRecipeHandler': ('EnderIO', 'enderio:soul_binder', 'MachineRecipeRegistry.getRecipesForMachine'),
+}
+
+
+def _catalog_profiles():
+    profiles = dict(NATIVE_CATALOGS)
+    path = Path(__file__).resolve().parents[1] / 'exporter/src/main/resources/nei-catalogs.txt'
+    for line in path.read_text(encoding='utf-8').splitlines():
+        if line.startswith('#'):
+            continue
+        name, owner, mode, evidence = line.split(';')
+        if name in profiles or name in INVENTORY_BINDINGS or mode not in {
+                'views', 'informational', 'out_of_scope', 'minecraft:crafting', 'gtnhintergalactic:space_pumping'}:
+            raise ComparisonError(f'Invalid or duplicate catalog profile: {name}')
+        profiles[name] = (owner, mode, evidence)
+    return profiles
+
+
+def _catalog_capture(row, profile, manifest, families, domains):
+    name = row['native_class']
+    owner, mode, proof = profile
+    mod = _inventory_owner(row, owner, manifest)
+    if not mod:
+        return {'status': 'unresolved', 'sources': [], 'reason': 'Handler owner or artifact not verified'}
+    capture = {'status': mode, 'sources': [], 'reason': proof,
+               'profile': {'owner': owner, 'sha256': mod['sha256'], 'version': mod['version'], 'class': name}}
+    if mode in ('informational', 'out_of_scope'):
+        return capture
+    views = mode == 'views'
+    if views:
+        proof = f'{name} all-recipes display, including only fields exposed by the handler'
+    if name in NATIVE_CATALOGS:
+        capture['profile'] = _inventory_profile(owner, name, manifest)
+    sources = [('nei:' + name if views else mode, proof)]
+    if mode == 'forestry:fabricator':
+        sources.append(('forestry:fabricator_smelting', 'RecipeManagers.fabricatorSmeltingManager.recipes'))
+    for family, evidence in sources:
+        domain = family if views or name in NATIVE_CATALOGS else family.replace(':', '.')
+        coverage = domains.get(domain, [])
+        stats = families.get(family)
+        count = stats['canonical_records'] if stats else 0
+        if not coverage:
+            capture.update(status='adapter_missing', reason=evidence + ' has no capture in this snapshot')
+            continue
+        status = 'display_only' if views else 'covered_declarations'
+        if len(coverage) != 1 or coverage[0]['status'] not in ('complete', 'partial') or coverage[0]['records'] != count:
+            status = 'capture_error'
+        elif views:
+            details = coverage[0].get('details', {})
+            if details.get('handler') != name or details.get('display_count') != count or details.get('failures') != []:
+                status = 'capture_error'
+            elif not count:
+                status = 'empty_display'
+        if stats:
+            stats['handler_registration_keys'].append(row['registration_key'])
+        capture['sources'].append({'family': family, 'domain': domain, 'canonical_records': count,
+            'coverage': coverage, 'mapping_proof': evidence, 'capture_status': status})
+        if capture['status'] not in ('adapter_missing', 'capture_error'):
+            capture.update(status=status, reason=evidence if status == 'capture_error' else proof)
+    return capture
+
+
 INVENTORY_SOURCE_REVISIONS = {
     'NotEnoughItems': ('NotEnoughItems', '897a22ad17509f3ae36ed2d5fdd61dbf94613b7f'),
     'gregtech': ('GT5-Unofficial', 'a74eaa4642f6097d7703650a1aa695d9983b8d47'),
@@ -1133,6 +1187,7 @@ def _inventory_coverage(snapshot, inventory):
             or set(manifest['files']) != filenames or not isinstance(manifest.get('snapshot_id'), str)):
         raise ComparisonError('Invalid canonical manifest for coverage inventory')
     rows = _inventory_rows(inventory, summary, manifest)
+    profiles = _catalog_profiles()
     families, domains, acquisition = {}, [], Counter()
     for filename in sorted(filenames):
         for record in _records(snapshot, filename, manifest['files']):
@@ -1167,6 +1222,10 @@ def _inventory_coverage(snapshot, inventory):
                 'unresolved_outputs': 0, 'handler_registration_keys': []})
     family_domains = {binding[1]: binding[2] for binding in INVENTORY_BINDINGS.values()}
     family_domains.update(gt_domains)
+    family_domains.update({family: family for _, family, _ in NATIVE_CATALOGS.values()})
+    family_domains.update({key: key for key in families if key.startswith('nei:')})
+    family_domains['gtnhintergalactic:space_pumping'] = 'gtnhintergalactic.space_pumping'
+    family_domains['forestry:fabricator_smelting'] = 'forestry:fabricator_smelting'
     for family, stats in families.items():
         domain = family_domains.get(family)
         stats['coverage'] = by_domain[domain] if domain else []
@@ -1220,6 +1279,8 @@ def _inventory_coverage(snapshot, inventory):
                     missing_domain, reason = INVENTORY_PARTIAL[row['native_class']]
                     capture.update(status='partially_covered_declarations', limitations=[{
                         'domain': missing_domain, 'coverage': by_domain[missing_domain], 'reason': reason}])
+        elif summary['authority']['status'] == 'verified' and row['native_class'] in profiles:
+            capture = _catalog_capture(row, profiles[row['native_class']], manifest, families, by_domain)
         elif summary['authority']['status'] == 'verified' and row['native_class'] in INVENTORY_OTHER_SOURCES:
             owner, status, domain, proof = INVENTORY_OTHER_SOURCES[row['native_class']]
             if _inventory_owner(row, owner, manifest):
@@ -1252,10 +1313,10 @@ def _inventory_coverage(snapshot, inventory):
             'coverage': domains, 'acquisition': [{'kind': key[0], 'owner': key[1], 'status': key[2], 'records': count}
                 for key, count in sorted(acquisition.items(), key=lambda item: str(item[0]))]},
         'gaps': [{'registration_key': row['registration_key'], 'status': row['capture']['status'],
-                 'reason': row['capture']['reason']} for row in result_rows if row['capture']['status'] not in ('covered_declarations', 'informational')],
+                 'reason': row['capture']['reason']} for row in result_rows if row['capture']['status'] not in ('covered_declarations', 'informational', 'out_of_scope')],
         'limitations': ['Every row is a registration, not a recipe or missing-recipe count',
             'Duplicate registrations share canonical source counts. Do not sum those counts as distinct recipes',
-            'Unknown source mappings do not prove missing adapters', 'Inventory-only capture does not verify recipe presentation']}
+            'Display-only counts do not verify native transactions or all custom-rendered fields', 'Unknown source mappings do not prove missing adapters', 'Inventory-only capture does not verify recipe presentation']}
 
 
 def inventory_markdown(report):
@@ -1274,6 +1335,10 @@ def inventory_markdown(report):
             ('covered_declarations', 'Captured declarations', 'The native source has captured catalog declarations. This does not prove execution.'),
             ('associated_declared_map', 'Declared map association', 'The verified GT base field identifies a declared map. Subclass behavior remains unknown.'),
             ('partially_covered_declarations', 'Partially captured source', 'Some native source declarations are captured. Additional handler sources or variants remain outside that scope.'),
+            ('display_only', 'NEI display', 'Observed recipe views only. Custom fields and execution require native verification.'),
+            ('empty_display', 'Empty NEI display', 'The all-recipes query returned no views. A native registry may still exist.'),
+            ('out_of_scope', 'Outside scope', 'Excluded from the recipe catalog for the reason below.'),
+            ('capture_error', 'Incomplete capture', 'The source is identified but a read failed or counts disagree.'),
             ('adapter_missing', 'Confirmed adapter gap', 'The exact native source is known and has no capture adapter. This is not a missing-recipe count.'),
             ('informational', 'Informational', 'Source evidence identifies information or instrumentation rather than a material recipe catalog.'),
             ('unresolved', 'Unresolved', 'Source identity, artifact proof or capture binding is insufficient. This does not establish a missing adapter.')):

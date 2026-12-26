@@ -42,6 +42,7 @@ public final class DataExporterMod {
     private final boolean neiReference = Boolean.getBoolean("gtnh.data.neiReference");
     private final CountDownLatch referenceSettled = new CountDownLatch(1);
     private volatile SnapshotWriter pendingWriter;
+    private NativeCapture pendingCapture;
     private JsonObject pendingManifest;
     private Path pendingDirectory;
     private volatile NativeLoginReadiness loginReadiness;
@@ -101,10 +102,10 @@ public final class DataExporterMod {
         if (client.theWorld == null || client.thePlayer == null || !client.isIntegratedServerRunning()) return;
         try {
             if (loginReadiness == null || !loginReadiness.isReady()) return;
-            if (neiReference && !NeiReferenceCapture.isReady()) return;
+            if (!NeiReferenceCapture.isReady()) return;
             captureStarted = true;
             bootstrapSettled.countDown();
-            if (neiReference) startReferenceDeadline();
+            startReferenceDeadline();
             String output = System.getProperty("gtnh.data.outputDir");
             if (output == null || output.trim().isEmpty()) throw new IllegalArgumentException("gtnh.data.outputDir is required");
             Path directory = Paths.get(output).toAbsolutePath();
@@ -120,33 +121,33 @@ public final class DataExporterMod {
                     client.getIntegratedServer().worldServerForDimension(0).getSeed());
                 manifest.getAsJsonObject("capture").add("native_login_sync", loginReadiness.evidence());
                 manifest.getAsJsonObject("capture").addProperty("pause_on_lost_focus", client.gameSettings.pauseOnLostFocus);
-                if (neiReference) {
-                    writer.close();
-                    manifest.add("files", writer.fileDeclarations());
-                    pendingManifest = manifest;
-                    pendingDirectory = directory;
-                    // Volatile handoff publishes the completed server capture to the client thread.
-                    pendingWriter = writer;
-                    return;
-                }
-                writer.publish(manifest);
-            } finally {
+                pendingCapture = capture;
+                pendingManifest = manifest;
+                pendingDirectory = directory;
+                // The client thread owns the streams after this volatile handoff
+                pendingWriter = writer;
+            } catch (Throwable error) {
                 writer.close();
+                throw error;
             }
-            LOG.info("GTNH data snapshot published at {}", directory.resolve("manifest.json"));
-            FMLCommonHandler.instance().exitJava(0, false);
         } catch (Throwable failure) { fail(failure); }
     }
 
     private void finishReferenceCapture() {
         SnapshotWriter writer = pendingWriter;
         pendingWriter = null;
-        try {
-            LOG.info("Capturing NEI reference on the client thread at {}", pendingDirectory);
-            NeiReferenceCapture.capture(pendingDirectory.resolve("nei-reference"), pendingManifest);
+        try (SnapshotWriter owned = writer) {
+            new NeiCatalogCapture(pendingCapture).capture();
+            pendingCapture.finishCoverage();
+            pendingManifest.getAsJsonObject("capture").addProperty("nei_catalogs", "client_tick_end");
+            owned.close();
+            if (neiReference) {
+                pendingManifest.add("files", owned.fileDeclarations());
+                NeiReferenceCapture.capture(pendingDirectory.resolve("nei-reference"), pendingManifest);
+            }
             writer.publish(pendingManifest);
             referenceSettled.countDown();
-            LOG.info("Paired canonical snapshot and NEI reference published at {}", pendingDirectory);
+            LOG.info("Snapshot published at {}", pendingDirectory);
             FMLCommonHandler.instance().exitJava(0, false);
         } catch (Throwable failure) { fail(failure); }
     }
