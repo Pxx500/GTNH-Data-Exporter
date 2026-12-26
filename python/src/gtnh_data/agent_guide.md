@@ -219,7 +219,10 @@ Families beginning with `nei:` record crafting displays. Inspect
 `conditions.native_inputs`, `display_result` and `display_other_stacks`
 for alternatives or auxiliary stacks. A view can be a generated example.
 Do not count views as distinct machine recipes or add their outputs to a
-balance. A zero view count leaves native registry coverage unknown.
+balance. A zero view count leaves native registry coverage unknown. Check
+`status(detail="extended")` and `coverage.details.native_source` for separately
+captured native-source observations, including measured counts and their limits.
+An empty view alone does not establish whether native declarations exist.
 
 Some captured catalogs are informational declarations. For example,
 `forestry:squeezer` retains static native ingredients and products with unresolved
@@ -562,6 +565,9 @@ regenerate in the steady-state ledger or be explicitly allowed feeds. A
 regenerating reagent can still require startup stock. Savings are relative to
 equal net target quantity and nominal recipe energy, without proving machine
 efficiency, overclock behavior or a global optimum.
+If the cheapest plan skips the primary feed, the solver checks whether
+strict net consumption is possible with the same recipes. Treat the cost
+of a resulting witness as a feasible cost, not a proven minimum.
 
 Some GT recipe maps expose display projections of custom machine logic. Eye of
 Harmony is one verified example. Its raw zero EU/t and one-item display outputs
@@ -679,7 +685,8 @@ locally rather than inventing an unsupported argument.
   a production loop
 - Network `complete` means verified witnesses were returned. It does not imply
   complete candidate coverage or global optimization. Check
-  `discovery.coverage_complete`, discovery exclusions and limits, solver
+  `coverage_complete`, solver `exclusions`, `discovery.coverage_complete`,
+  discovery exclusions and limits, solver
   `search.complete` and `search.limit_reasons`. `incomplete` without solutions
   must not become an impossibility claim. `unsupported` requires inspecting the
   reasons rather than silently substituting another identity or predicate

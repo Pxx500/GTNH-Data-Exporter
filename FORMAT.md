@@ -192,6 +192,14 @@ be null and membership is carried by `match.group_id`. Presence amount is
 the amount required to be present, not amount consumed. Preserve native
 amount zero separately if useful for provenance. Tool wear and returned
 containers are explicit extensions, never silently treated as consumed items.
+In GT ore-dictionary slots the ore group and explicitly declared stacks are
+alternative predicates. Explicit stacks keep exact or wildcard metadata and
+the recipe's NBT sensitivity. Their required quantity comes from the base
+slot. Each stack's own quantity is retained as `native_amount`.
+Within one execution, simultaneous presence slots for the same resource add
+up. Between executions the same stock can be reused. A choice's consumption
+chance takes precedence over its slot's chance. Zero consumption requires
+presence and cannot form a material edge.
 An unregistered native item is retained as a `native_unknown` choice with
 `resource_id: null` and a `native_item` record containing its class, amount,
 metadata, typed NBT and display name. It does not become a fabricated registry
@@ -244,6 +252,11 @@ in `conditions.native_output_evidence`, separate from the existing
 `output_transformations` certificate. The private shapeless validator is not
 executed or guessed. Its input predicates and executability remain unresolved,
 even when a fixed output supports lookup.
+
+Unhandled crafting classes retain their nominal output for lookup with
+`native_template: true`, null chance and unresolved output behavior.
+Native NBT values inside declarations, including Thaumcraft infusion output
+modifiers, retain their tag type and value.
 
 `forestry:squeezer` captures static declarations from the verified Forestry
 4.11.39 manager. Each declared stack is a separate AND requirement with its
@@ -691,13 +704,21 @@ to classify registrations and canonical process families. Add
 is `SNAPSHOT/nei-reference`. Ordinary recipe comparison does not accept an
 inventory reference. Unsupported sources, informational handlers and unresolved
 mappings are reported separately.
+An unavailable source and an observed empty native registry have distinct
+statuses, `source_unavailable` and `empty_native`. Neither establishes
+positive declaration coverage.
 
 ## Dataset operations
 
 The same operations serve HTTP, CLI and MCP. Opening a Dataset fixes one
-snapshot identity. Import verifies checksums, counts and references, builds
-a replacement SQLite index, then activates it. A failed import preserves
-the existing usable index. Never accept a silently lossy import.
+snapshot identity. Import reads the same compressed bytes it checksums and
+validates counts and references. It stages the canonical SQLite database and
+its prepared graph together. The graph filename includes the database name,
+a digest of the manifest and the analysis version. Publishing that graph
+before the canonical rename keeps the previous database and graph usable
+if activation fails. Unselected graph files are rebuildable caches.
+Registry copies are checked against the manifest counts and references
+before their snapshot ID is registered.
 
 Initial operations are `status`, `find_resources`, `get_resource`,
 `find_processes`, `get_process`, `get_group`, `find_sources`,
@@ -980,10 +1001,11 @@ policy. An `incompatible` preflight skips recipe discovery and distance work,
 while charging actual endpoint classification. It adds no fictional recipe edge.
 Missing, failed or malformed item hierarchy
 is unknown. Fluids are not applicable. A partial recognition status cannot
-establish complete category enforcement. Prepared analysis version 7 stores
-these facts and the exact captured process family in the existing flow sidecar.
-An incompatible version requires an explicit rebuild. Captured resource
-identities remain unchanged.
+establish complete category enforcement. Prepared analysis version 8 stores
+these facts and the exact captured process family and excludes zero-consumption
+edges. Use `rebuild_flow_index` for older databases and
+`flow_index_status` to locate the active graph. Captured resource identities
+remain unchanged.
 
 `path_selection` is `diverse` by default, or `shortest` or `material`. Diverse selection
 spreads emitted dependency paths across consumed input-slot branches at the
@@ -1254,10 +1276,19 @@ Machine conditions are retained and not universally evaluated.
 `global_optimum_proven=false`. Discovery limits and solver limits are separate.
 An accepted exact witness may coexist with incomplete candidate coverage.
 Alternative support exclusions do not enumerate all networks or all cycles.
+If a minimum-cost witness fails strict primary-feed consumption, the solver
+minimizes the net primary balance on the same support before excluding any
+recipes. A negative balance establishes feasibility. Such a witness need
+not minimize cost. Invalid candidates, worker failures and broken response
+sequences prevent a claim of exhaustive coverage. Without a verified witness
+these failures produce `incomplete`.
 
 Boundary profiles contain exact snapshot IDs, basic resource IDs, revision
-numbers and a query scope. Their atomic JSON sidecar is separate from the
-canonical snapshot and rebuildable index. Basic resources are declared
+numbers and a query scope. The JSON filename includes the database name and
+a digest of the snapshot ID. Reusing the same database path for a different
+snapshot selects a separate profile file. Returning to the original snapshot
+selects its profiles again. Old path-only profile files are left untouched
+and are no longer read. Basic resources are declared
 external-feed assumptions. A target already marked basic returns a boundary
 quantity without inventing a delivery recipe.
 
