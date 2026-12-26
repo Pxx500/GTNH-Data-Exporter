@@ -1,8 +1,15 @@
+import subprocess
 import unittest
+from functools import partial
+from unittest.mock import patch
 from fractions import Fraction
 
-from gtnh_data.network import nominal_energy, solve_network
+from gtnh_data.network import nominal_energy, solve_network as solve
 from .test_balance import recipe, slot
+
+
+# Worker startup includes the symbolic solver import on a cold machine.
+solve_network = partial(solve, timeout_seconds=30)
 
 
 def variant(id, inputs, outputs, eu, duration=1):
@@ -92,7 +99,12 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(unknown["status"], "unsupported")
         self.assertEqual(unknown["exclusions"][0]["kind"], "unsupported_accounting")
         valid = variant("valid", [slot("water", 1)], [("hydrogen", 1)], 1)
-        limited = solve_network([valid], target_id="hydrogen", allowed_feed_ids={"water"}, timeout_seconds=0.001)
+        with patch("gtnh_data.network.subprocess.Popen") as launch:
+            worker = launch.return_value
+            worker.communicate.side_effect = [subprocess.TimeoutExpired("solver", 1), ("", "")]
+            limited = solve_network([valid], target_id="hydrogen", allowed_feed_ids={"water"})
+            worker.kill.assert_called_once_with()
+            self.assertEqual(worker.communicate.call_count, 2)
         self.assertEqual(limited["status"], "incomplete")
         self.assertIn("solver_timeout", limited["search"]["limit_reasons"])
         self.assertFalse(limited["solutions"])

@@ -20,6 +20,10 @@ from gtnh_data.cli import main
 from .mcp_response import call_diagnostic
 from .artifacts import choice, process, resource, slot, snapshot
 
+# The network API limits the entire worker lifetime, including cold startup.
+NETWORK_TIMEOUT = 30
+
+
 def network_semantics(result):
     copied = json.loads(json.dumps(result))
     for field in ('elapsed_seconds', 'distance_work', 'distance_seconds', 'distance_cache_hit'):
@@ -273,7 +277,7 @@ class TransportTests(unittest.TestCase):
     def test_network_http_and_cli_forward_profiles_benchmark_feeds_and_exact_accounting(self):
         self.dataset.save_boundary_profile('basics', name='Basics', base_resource_ids=['a'])
         common = dict(target_id='b', target_amount=2, max_depth=3, max_processes=20, max_variants=20, max_resources=32,
-                      max_solutions=1, max_solves=2, timeout_seconds=5)
+                      max_solutions=1, max_solves=2, timeout_seconds=NETWORK_TIMEOUT)
         operations = [('plan-to-bases', 'plan_to_bases', dict(common, profile_id='basics')),
                       ('audit-energy', 'audit_energy', dict(common, primary_feed_id='a', benchmark_process_id='convert', profile_id='basics', allowed_feed_ids=['a']))]
         for command, operation, arguments in operations:
@@ -295,14 +299,14 @@ class TransportTests(unittest.TestCase):
     def test_official_mcp_networks_and_profile_mutations_keep_typed_results_and_honest_annotations(self):
         self.dataset.save_boundary_profile('basics', name='Basics', base_resource_ids=['a'])
         common = dict(target_id='b', max_depth=3, max_processes=20, max_variants=20, max_resources=32,
-                      max_solutions=1, max_solves=2, timeout_seconds=5)
+                      max_solutions=1, max_solves=2, timeout_seconds=NETWORK_TIMEOUT)
         operations = [('plan_to_bases', dict(common, profile_id='basics')),
                       ('audit_energy', dict(common, primary_feed_id='a', benchmark_process_id='convert', allowed_feed_ids=['a']))]
         expected = {operation: getattr(self.dataset, operation)(**arguments) for operation, arguments in operations}
         async def exercise():
             parameters = StdioServerParameters(command=sys.executable, args=['-m', 'gtnh_data', 'mcp', '--database', str(self.database)], env=dict(os.environ))
             async with stdio_client(parameters) as (read_stream, write_stream):
-                async with ClientSession(read_stream, write_stream, read_timeout_seconds=15) as session:
+                async with ClientSession(read_stream, write_stream, read_timeout_seconds=NETWORK_TIMEOUT + 15) as session:
                     await session.initialize()
                     tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                     self.assertFalse(tools['save_boundary_profile'].annotations.read_only_hint)
