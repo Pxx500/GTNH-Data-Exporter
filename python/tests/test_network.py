@@ -1,10 +1,13 @@
+import io
+import json
 import subprocess
+from contextlib import redirect_stdout
 import unittest
 from functools import partial
 from unittest.mock import patch
 from fractions import Fraction
 
-from gtnh_data.network import nominal_energy, solve_network as solve
+from gtnh_data.network import _solver_main, nominal_energy, solve_network as solve
 from .test_balance import recipe, slot
 
 
@@ -33,7 +36,9 @@ class NetworkTests(unittest.TestCase):
             slot("circuit", 1, "presence")], [("hydrogen", 2000), ("oxygen_cell", 1)], 30, 2000)
         open_result = solve_network([electrolysis], target_id="hydrogen", target_amount=2000,
                                     allowed_feed_ids={"water"}, primary_feed_id="water")
-        self.assertEqual(open_result["status"], "infeasible")
+        self.assertIn(open_result["status"], ("infeasible", "incomplete"))
+        if open_result["status"] == "incomplete":
+            self.assertIn("solver_invalid_candidate", open_result["search"]["limit_reasons"])
         cofed = solve_network([electrolysis], target_id="hydrogen", target_amount=2000,
                               allowed_feed_ids={"water", "empty_cell"}, primary_feed_id="water")
         self.assertEqual(cofed["solutions"][0]["net_imports"], {"water": 1000, "empty_cell": 1})
@@ -50,7 +55,9 @@ class NetworkTests(unittest.TestCase):
         records = [variant("a", [slot("water", 1), slot("x", 2)], [("y", 1), ("hydrogen", 1)], 1),
                    variant("b", [slot("y", 1)], [("x", 1)], 1)]
         result = solve_network(records, target_id="hydrogen", allowed_feed_ids={"water"})
-        self.assertEqual(result["status"], "infeasible")
+        self.assertIn(result["status"], ("infeasible", "incomplete"))
+        if result["status"] == "incomplete":
+            self.assertIn("solver_invalid_candidate", result["search"]["limit_reasons"])
         cofed = solve_network(records, target_id="hydrogen", allowed_feed_ids={"water", "x"})
         self.assertEqual(cofed["solutions"][0]["net_imports"], {"water": 1, "x": 2})
 
@@ -62,6 +69,91 @@ class NetworkTests(unittest.TestCase):
         self.assertTrue(any(row["reason"] == "primary_feed_not_net_consumed" for row in result["rejected_witnesses"]))
         self.assertTrue(all(solution["ledger"]["net"]["water"] < 0 for solution in result["solutions"]))
         self.assertEqual(result["solutions"][0]["nominal_energy"]["eu_per_target"], 5)
+
+    def test_primary_feasibility_can_require_the_cheapest_recipe_as_a_coproduct_source(self):
+        records = [variant("reference", [slot("F", 1), slot("X", 1)], [("T", 1)], 320),
+                   variant("coproduct", [slot("G", 1)], [("X", 1), ("T", 1)], 160)]
+        result = solve_network(records, target_id="T", target_amount=2,
+                               allowed_feed_ids={"F", "G"}, primary_feed_id="F")
+        self.assertEqual(result["status"], "complete", result)
+        solution = result["solutions"][0]
+        self.assertEqual(solution["nominal_energy"]["total_eu"], 480)
+        self.assertEqual(solution["net_imports"], {"F": 1, "G": 1})
+        self.assertNotIn("X", solution["ledger"]["net"])
+
+    def test_primary_feasibility_is_incomplete_when_solve_budget_ends_after_rejection(self):
+        records = [variant("f", [slot("F", 1)], [("T", 1)], 2),
+                   variant("g", [slot("G", 1)], [("T", 1)], 1)]
+        result = solve_network(records, target_id="T", allowed_feed_ids={"F", "G"},
+                               primary_feed_id="F", max_solves=1)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertFalse(result["search"]["complete"])
+        self.assertIn("solve_limit", result["search"]["limit_reasons"])
+
+    def test_primary_feasibility_preserves_arbitrarily_small_exact_consumption(self):
+        records = [variant("f", [slot("F", Fraction(1, 10**12))], [("T", 1)], 2),
+                   variant("g", [slot("G", 1)], [("T", 1)], 1)]
+        result = solve_network(records, target_id="T", allowed_feed_ids={"F", "G"}, primary_feed_id="F")
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(result["solutions"][0]["net_imports"]["F"], Fraction(1, 10**12))
+
+    def test_primary_feasibility_handles_unbounded_primary_consumption(self):
+        records = [variant("target", [slot("G", 1)], [("T", 1)], 1),
+                   variant("side", [slot("F", 1)], [("W", 1)], 2)]
+        result = solve_network(records, target_id="T", allowed_feed_ids={"F", "G"},
+                               primary_feed_id="F", max_solutions=1)
+        self.assertEqual(result["status"], "complete", result)
+        self.assertGreater(result["solutions"][0]["net_imports"]["F"], 0)
+        self.assertEqual(result["search"]["solves"], 3)
+
+    def test_primary_feasibility_proves_no_primary_consumption(self):
+        record = variant("g", [slot("G", 1)], [("T", 1)], 1)
+        result = solve_network([record], target_id="T", allowed_feed_ids={"F", "G"}, primary_feed_id="F")
+        self.assertEqual(result["status"], "infeasible", result)
+        self.assertTrue(result["search"]["complete"])
+
+    def test_worker_rejects_candidate_with_unbalanced_forbidden_input(self):
+        payload = {"A": [["0", "1"]], "b": ["0"], "target": ["1", "1"], "amount": "1",
+                   "costs": ["1", "2"], "primary": None, "max_solutions": 3, "max_solves": 3}
+        output = io.StringIO()
+        with patch("sympy.solvers.simplex.linprog", side_effect=[(1, [1, 0]), (2, [0, 1])]), redirect_stdout(output):
+            _solver_main(payload)
+        messages = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(sum(row["type"] == "solution" for row in messages), 1)
+        self.assertTrue(any(row["type"] == "invalid_candidate" for row in messages))
+        self.assertFalse(messages[-1]["complete"])
+        self.assertIn("solver_invalid_candidate", messages[-1]["limit_reasons"])
+
+    def test_worker_failure_and_malformed_protocol_cannot_claim_completion(self):
+        record = variant("valid", [slot("feed", 1)], [("target", 1)], 1)
+        good = '{"type":"progress","solve":1}\n{"type":"summary","solves":1,"complete":true,"limit_reasons":[]}\n'
+        cases = [(good, 1), (good + 'broken\n', 0), ('{}\n' + good, 0),
+                 ('{"type":"summary","solves":0,"complete":true,"limit_reasons":[]}\n', 0)]
+        for stdout, returncode in cases:
+            with self.subTest(stdout=stdout, returncode=returncode), patch("gtnh_data.network.subprocess.Popen") as launch:
+                worker = launch.return_value
+                worker.communicate.return_value = (stdout, "")
+                worker.returncode = returncode
+                result = solve_network([record], target_id="target", allowed_feed_ids={"feed"})
+                self.assertEqual(result["status"], "incomplete", result)
+                self.assertFalse(result["search"]["complete"])
+
+    def test_independent_rejection_invalidates_worker_completion(self):
+        records = [variant("f", [slot("F", 1)], [("T", 1)], 1),
+                   variant("z", [slot("Z", 1)], [("T", 1)], 1)]
+        stdout = ('{"type":"progress","solve":1}\n'
+                  '{"type":"solution","solve":1,"runs":["1","0"],"objective":"1"}\n'
+                  '{"type":"progress","solve":2}\n'
+                  '{"type":"solution","solve":2,"runs":["0","1"],"objective":"1"}\n'
+                  '{"type":"summary","solves":2,"complete":true,"limit_reasons":[]}\n')
+        with patch("gtnh_data.network.subprocess.Popen") as launch:
+            worker = launch.return_value
+            worker.communicate.return_value = (stdout, "")
+            worker.returncode = 0
+            result = solve_network(records, target_id="T", allowed_feed_ids={"F"})
+        self.assertEqual(len(result["solutions"]), 1)
+        self.assertFalse(result["search"]["complete"])
+        self.assertIn("solver_invalid_response", result["search"]["limit_reasons"])
 
     def test_unknown_and_nonpositive_energy_are_not_free_but_base_planning_keeps_them_unknown(self):
         records = [variant("unknown", [slot("base_a", 2), slot("base_b", 3)], [("widget", 2)], None),

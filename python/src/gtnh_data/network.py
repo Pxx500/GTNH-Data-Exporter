@@ -205,70 +205,109 @@ def solve_network(variants, *, target_id, target_amount=1, allowed_feed_ids,
         stdout, stderr = worker.communicate()
     summary = None
     observed_solves = 0
+    protocol_error = False
+    candidate_error = False
     for line in stdout.splitlines():
         try:
             message = json.loads(line)
-        except json.JSONDecodeError:
-            result["rejected_witnesses"].append({"reason": "Malformed solver response"})
-            continue
-        observed_solves = max(observed_solves, message.get("solve", 0))
-        if message["type"] == "summary":
-            summary = message
-        elif message["type"] == "primary_rejected":
-            result["rejected_witnesses"].append({"reason": "primary_feed_not_net_consumed", "solve": message["solve"]})
-        elif message["type"] == "solution":
-            runs = [Fraction(v) for v in message["runs"]]
-            active = [(column, count) for column, count in zip(columns, runs) if count > 0]
-            records = {column["variant_id"]: column["process"] for column, _ in active}
-            selections = {column["variant_id"]: column["selections"] for column, _ in active}
-            ledger = net_ledger(records, {column["variant_id"]: count for column, count in active},
-                                selections=selections, yield_mode=yield_mode)
-            valid = (len(runs) == len(columns) and all(v >= 0 for v in runs) and ledger["status"] == "complete"
-                     and ledger["net"].get(target_id, Fraction()) == target_amount
-                     and all(amount >= 0 for resource, amount in ledger["net"].items() if resource not in feeds)
-                     and (primary_feed_id is None or ledger["net"].get(primary_feed_id, Fraction()) < 0))
-            total_objective = sum((cost * count for cost, count in zip(costs, runs)), Fraction())
-            if not valid or total_objective != Fraction(message["objective"]):
-                result["rejected_witnesses"].append({"reason": "Exact independent witness verification failed"})
+            if not isinstance(message, dict) or summary is not None:
+                raise ValueError("Invalid message or data after summary")
+            kind = message.get("type")
+            if kind == "summary":
+                if (type(message.get("solves")) is not int or message["solves"] != observed_solves
+                        or observed_solves < 1
+                        or type(message.get("complete")) is not bool
+                        or not isinstance(message.get("limit_reasons"), list)
+                        or any(not isinstance(reason, str) or not reason for reason in message["limit_reasons"])
+                        or message["complete"] != (not message["limit_reasons"])):
+                    raise ValueError("Invalid summary")
+                summary = message
                 continue
-            scale = lcm(*(count.denominator for _, count in active))
-            normalized = witness_ledger(records, [{"process_id": column["variant_id"], "runs": count,
-                                                   "selections": column["selections"]} for column, count in active],
-                                        yield_mode=yield_mode)
-            steps = [{"process_id": column["variant_id"], "runs": count * scale,
-                      "selections": column["selections"]} for column, count in active]
-            steps = _ordered_steps(records, steps, ledger, feeds, scale, start_stock, yield_mode)
-            startup = witness_ledger(records, steps, start_stock=start_stock, yield_mode=yield_mode)
-            startup.update(batch_scale=scale, target_amount=target_amount * scale,
-                           ordering="funded_batches_first_conservative_deadlock_seeds")
-            executions = [{"variant_id": column["variant_id"], "process_id": column["process_id"],
-                           "runs": count, "selections": column["selections"],
-                           "ledger": step["ledger"]} for (column, count), step in zip(active, normalized["steps"])]
-            unknown = [{"process_id": column["process_id"], "variant_id": column["variant_id"],
-                        "reason": column["energy_reason"]} for column, _ in active if column["energy"] is None]
-            total_eu = None if unknown else sum((column["energy"] * count for column, count in active), Fraction())
-            ids = {column["variant_id"]: column["process_id"] for column, _ in active}
-            _canonical_ids(startup, ids)
-            _canonical_ids(ledger, ids)
-            for execution in executions:
-                _canonical_ids(execution["ledger"], ids)
-            result["solutions"].append({"executions": executions, "ledger": ledger,
-                "net_imports": {resource: -amount for resource, amount in ledger["net"].items() if amount < 0},
-                "net_coproducts": {resource: amount for resource, amount in ledger["net"].items()
-                                   if amount > 0 and resource != target_id},
-                "nominal_energy": {"status": "unknown" if unknown else "known", "total_eu": total_eu,
-                                   "eu_per_target": total_eu / target_amount if total_eu is not None else None,
-                                   "unknown_processes": unknown},
-                "objective_value": total_objective, "integer_batch_scale": scale,
-                "startup": startup, "witness_verified": True})
-    limits = [] if summary is None else summary["limit_reasons"]
+            solve = message.get("solve")
+            if type(solve) is not int or solve < 1 or solve > max_solves:
+                raise ValueError("Invalid solve count")
+            if kind == "progress":
+                if solve != observed_solves + 1:
+                    raise ValueError("Invalid progress sequence")
+                observed_solves = solve
+                continue
+            if solve != observed_solves:
+                raise ValueError("Message does not match progress")
+            if kind == "primary_rejected":
+                result["rejected_witnesses"].append({"reason": "primary_feed_not_net_consumed", "solve": solve})
+                continue
+            if kind == "invalid_candidate":
+                result["rejected_witnesses"].append({"reason": "Worker candidate verification failed", "solve": solve})
+                candidate_error = True
+                continue
+            if kind != "solution" or not isinstance(message.get("runs"), list):
+                raise ValueError("Unknown or malformed solver message")
+            runs = [Fraction(v) for v in message["runs"]]
+            objective_value = Fraction(message["objective"])
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError, ZeroDivisionError):
+            result["rejected_witnesses"].append({"reason": "Malformed solver response"})
+            protocol_error = True
+            continue
+        active = [(column, count) for column, count in zip(columns, runs) if count > 0]
+        records = {column["variant_id"]: column["process"] for column, _ in active}
+        selections = {column["variant_id"]: column["selections"] for column, _ in active}
+        ledger = net_ledger(records, {column["variant_id"]: count for column, count in active},
+                            selections=selections, yield_mode=yield_mode)
+        valid = (len(runs) == len(columns) and all(v >= 0 for v in runs) and ledger["status"] == "complete"
+                 and ledger["net"].get(target_id, Fraction()) == target_amount
+                 and all(amount >= 0 for resource, amount in ledger["net"].items() if resource not in feeds)
+                 and (primary_feed_id is None or ledger["net"].get(primary_feed_id, Fraction()) < 0))
+        total_objective = sum((cost * count for cost, count in zip(costs, runs)), Fraction())
+        if not valid or total_objective != objective_value:
+            result["rejected_witnesses"].append({"reason": "Exact independent witness verification failed"})
+            protocol_error = True
+            continue
+        scale = lcm(*(count.denominator for _, count in active))
+        normalized = witness_ledger(records, [{"process_id": column["variant_id"], "runs": count,
+                                               "selections": column["selections"]} for column, count in active],
+                                    yield_mode=yield_mode)
+        steps = [{"process_id": column["variant_id"], "runs": count * scale,
+                  "selections": column["selections"]} for column, count in active]
+        steps = _ordered_steps(records, steps, ledger, feeds, scale, start_stock, yield_mode)
+        startup = witness_ledger(records, steps, start_stock=start_stock, yield_mode=yield_mode)
+        startup.update(batch_scale=scale, target_amount=target_amount * scale,
+                       ordering="funded_batches_first_conservative_deadlock_seeds")
+        executions = [{"variant_id": column["variant_id"], "process_id": column["process_id"],
+                       "runs": count, "selections": column["selections"],
+                       "ledger": step["ledger"]} for (column, count), step in zip(active, normalized["steps"])]
+        unknown = [{"process_id": column["process_id"], "variant_id": column["variant_id"],
+                    "reason": column["energy_reason"]} for column, _ in active if column["energy"] is None]
+        total_eu = None if unknown else sum((column["energy"] * count for column, count in active), Fraction())
+        ids = {column["variant_id"]: column["process_id"] for column, _ in active}
+        _canonical_ids(startup, ids)
+        _canonical_ids(ledger, ids)
+        for execution in executions:
+            _canonical_ids(execution["ledger"], ids)
+        result["solutions"].append({"executions": executions, "ledger": ledger,
+            "net_imports": {resource: -amount for resource, amount in ledger["net"].items() if amount < 0},
+            "net_coproducts": {resource: amount for resource, amount in ledger["net"].items()
+                               if amount > 0 and resource != target_id},
+            "nominal_energy": {"status": "unknown" if unknown else "known", "total_eu": total_eu,
+                               "eu_per_target": total_eu / target_amount if total_eu is not None else None,
+                               "unknown_processes": unknown},
+            "objective_value": total_objective, "integer_batch_scale": scale,
+            "startup": startup, "witness_verified": True})
+    limits = [] if summary is None else list(summary["limit_reasons"])
     if timed_out:
         limits.append("solver_timeout")
+    elif worker.returncode != 0:
+        limits.append("solver_failure")
+        result["rejected_witnesses"].append({"reason": "Solver process failed", "detail": stderr[-1000:]})
     if summary is None and not timed_out:
+        limits.append("solver_incomplete_response")
         result["rejected_witnesses"].append({"reason": "Solver failed before reporting completion",
                                              "detail": stderr[-1000:]})
+    if candidate_error:
+        limits.append("solver_invalid_candidate")
+    if protocol_error:
+        limits.append("solver_invalid_response")
     result["search"].update(solves=summary["solves"] if summary else observed_solves,
-        complete=bool(summary and summary["complete"] and not timed_out), truncated=bool(limits),
+        complete=bool(summary and summary["complete"] and not limits), truncated=bool(limits),
         limit_reasons=sorted(set(limits)), elapsed_seconds=time.monotonic() - started)
     result["solutions"].sort(key=lambda solution: solution["objective_value"])
     result["status"] = ("complete" if result["solutions"] else "incomplete" if limits
@@ -290,37 +329,62 @@ def _solver_main(payload):
     target = [[Rational(v) for v in payload["target"]]]
     amount = [Rational(payload["amount"])]
     primary = [Rational(v) for v in payload["primary"]] if payload["primary"] is not None else None
-    queue, queued, solutions = deque([frozenset()]), {frozenset()}, set()
+    queue, queued, solutions = deque([(frozenset(), "cost")]), {(frozenset(), "cost")}, set()
     solves, limits = 0, set()
     while queue and solves < payload["max_solves"] and len(solutions) < payload["max_solutions"]:
-        excluded = queue.popleft()
+        excluded, mode = queue.popleft()
         solves += 1
         emit({"type": "progress", "solve": solves})
+        objective = primary if mode == "primary" else costs
+        solve_matrix = matrix + [primary] if mode == "primary_unbounded" else matrix
+        solve_rhs = bounds_rhs + [-1] if mode == "primary_unbounded" else bounds_rhs
         try:
-            optimum, runs = linprog(costs, Matrix(matrix) if matrix else None,
-                Matrix(bounds_rhs) if matrix else None, target, amount,
+            optimum, runs = linprog(objective, Matrix(solve_matrix), Matrix(solve_rhs), target, amount,
                 bounds={i: (0, 0) for i in excluded} or None)
         except InfeasibleLPError:
+            if mode == "primary_unbounded":
+                limits.add("solver_inconsistent")
             continue
         except UnboundedLPError:
-            limits.add("solver_unbounded")
+            if mode == "primary":
+                # Unbounded negative primary balance implies primary <= -1 is feasible.
+                job = (excluded, "primary_unbounded")
+                queued.add(job)
+                queue.appendleft(job)
+            else:
+                limits.add("solver_unbounded")
+            continue
+        valid = (len(runs) == len(costs) and all(v >= 0 for v in runs)
+                 and all(runs[i] == 0 for i in excluded)
+                 and all(sum(a * x for a, x in zip(row, runs)) <= b for row, b in zip(solve_matrix, solve_rhs))
+                 and sum(a * x for a, x in zip(target[0], runs)) == amount[0]
+                 and sum(a * x for a, x in zip(objective, runs)) == optimum)
+        if not valid:
+            limits.add("solver_invalid_candidate")
+            emit({"type": "invalid_candidate", "solve": solves})
+            continue
+        if primary is not None and sum(v * n for v, n in zip(primary, runs)) >= 0:
+            emit({"type": "primary_rejected", "solve": solves})
+            if mode == "cost":
+                job = (excluded, "primary")
+                if job not in queued:
+                    queued.add(job)
+                    queue.appendleft(job)
             continue
         active = [i for i, count in enumerate(runs) if count > 0]
         for index in active:
-            next_exclusion = excluded | {index}
-            if next_exclusion not in queued:
+            job = (excluded | {index}, "cost")
+            if job not in queued:
                 if len(queued) >= payload["max_solves"]:
                     limits.add("alternative_support_limit")
                     break
-                queued.add(next_exclusion)
-                queue.append(next_exclusion)
-        if primary is not None and sum(v * n for v, n in zip(primary, runs)) >= 0:
-            emit({"type": "primary_rejected", "solve": solves})
-            continue
+                queued.add(job)
+                queue.append(job)
         signature = tuple(runs)
         if signature not in solutions:
             solutions.add(signature)
-            emit({"type": "solution", "runs": [str(v) for v in runs], "objective": str(optimum), "solve": solves})
+            total_cost = sum(v * n for v, n in zip(costs, runs))
+            emit({"type": "solution", "runs": [str(v) for v in runs], "objective": str(total_cost), "solve": solves})
     if queue:
         limits.add("solution_limit" if len(solutions) >= payload["max_solutions"] else "solve_limit")
     emit({"type": "summary", "solves": solves, "limit_reasons": sorted(limits), "complete": not limits})

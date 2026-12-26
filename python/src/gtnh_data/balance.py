@@ -143,17 +143,18 @@ def net_ledger(processes, executions, *, selections=None, groups=None, yield_mod
                 raise ValueError("Native dynamic recipe declarations are unresolved")
             if conditions.get("enabled") is False or conditions.get("fake") is True:
                 raise ValueError("Native recipe is disabled or display-only")
+            step_presence = defaultdict(Fraction)
             for index, slot in enumerate(process["inputs"]):
                 resource, choice = _chosen(slot, index, selections.get(pid, {}), groups)
                 amount = _positive(choice.get("amount"), zero=True)
                 role = slot.get("role")
                 if role == "presence":
-                    presence[resource] = max(presence[resource], amount)
+                    step_presence[resource] += amount
                 elif role == "consume":
                     probability = _chance(choice.get("consumption_chance", slot.get("consumption_chance", Fraction(1))))
                     consumed[resource] += amount * runs * (probability if yield_mode == "expected" else int(probability > 0))
                     if probability == 0:
-                        presence[resource] = max(presence[resource], amount)
+                        step_presence[resource] += amount
                     else:
                         requirements[resource] += amount * runs
                     if probability < 1:
@@ -161,6 +162,8 @@ def net_ledger(processes, executions, *, selections=None, groups=None, yield_mod
                                                      "kind": "input_consumption", "chance": probability})
                 else:
                     raise ValueError("Input role isn't consume or presence")
+            for resource, amount in step_presence.items():
+                presence[resource] = max(presence[resource], amount)
             for index, output in enumerate(process["outputs"]):
                 resource = output.get("resource_id")
                 if not isinstance(resource, str) or not resource:

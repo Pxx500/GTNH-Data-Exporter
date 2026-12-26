@@ -141,6 +141,19 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual(ledger["consumed"], {"a": Fraction(2), "b": Fraction(1)})
         self.assertEqual(ledger["presence"], {"tool": Fraction(1)})
 
+    def test_repeated_presence_slots_are_simultaneous_and_reusable_between_runs(self):
+        process = recipe("r", [slot("tool", 1, "presence"), slot("tool", 1, chance=Fraction(0)),
+                               slot("feed", 1)], [("target", 1, Fraction(1))])
+        processes = {"r": process}
+        ledger = net_ledger(processes, {"r": 3})
+        self.assertEqual(ledger["presence"], {"tool": 2})
+        self.assertEqual(ledger["requirements"], {"tool": 2, "feed": 3})
+        steps = [{"process_id": "r", "runs": 1}, {"process_id": "r", "runs": 1}]
+        short = witness_ledger(processes, steps, start_stock={"tool": 1, "feed": 2})
+        self.assertFalse(short["feasible"])
+        self.assertEqual(short["required_start_stock"], {"tool": 2, "feed": 2})
+        self.assertTrue(witness_ledger(processes, steps, start_stock={"tool": 2, "feed": 2})["feasible"])
+
     def test_gaining_return_loop_has_explicit_start_stock_and_no_external_consumption(self):
         processes = {
             "split": recipe("split", [slot("a", 2)], [("b", 1, Fraction(1))]),

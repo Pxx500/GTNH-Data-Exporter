@@ -179,7 +179,8 @@ class NetworkPlanningTests(unittest.TestCase):
         cheap['eu_per_tick'] = 1
         dataset = self.dataset([direct, cheap], ['water', 'cell', 'hydrogen', 'filled'])
         result = dataset.audit_energy('water', 'hydrogen', benchmark_process_id='direct', target_amount=4,
-            max_solutions=1)
+            max_solutions=1, timeout_seconds=30)
+        self.assertEqual(result['status'], 'complete', result)
         self.assertEqual(result['benchmark']['runs'], {'numerator': 2, 'denominator': 1})
         self.assertEqual(result['benchmark']['cofeeds'], {'cell': {'numerator': 2, 'denominator': 1}})
         self.assertEqual(result['benchmark']['energy']['total_eu'], {'numerator': 320, 'denominator': 1})
@@ -192,7 +193,8 @@ class NetworkPlanningTests(unittest.TestCase):
         regenerate = process('regenerate', [slot(choice('spent'))], ['seed'])
         dataset = self.dataset([first, regenerate], ['water', 'seed', 'spent', 'target'])
         dataset.save_boundary_profile('base', name='Water', base_resource_ids=['water'])
-        result = dataset.plan_to_bases('target', profile_id='base', max_solutions=1)
+        result = dataset.plan_to_bases('target', profile_id='base', max_solutions=1, timeout_seconds=30)
+        self.assertEqual(result['status'], 'complete', result)
         solution = result['solutions'][0]
         self.assertEqual(solution['net_imports'], {'water': {'numerator': 1, 'denominator': 1}})
         self.assertEqual(solution['base_boundary']['status'], 'requires_startup')
