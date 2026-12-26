@@ -2235,7 +2235,7 @@ class Dataset:
         path_selection, view = request['path_selection'], request['view']
         _, _, group_exclusions, tier_filter = deepcopy(context)
         route, paths, search, limit_reasons, duplicates, branches = snapshot
-        resources = {id: self._record(connection, 'resources', id) for id in (start_id, target_id)}
+        resource_ids = {start_id, target_id}
         processes, edges, input_slots, matching_candidates = {}, {}, {}, {}
         unresolved = set()
 
@@ -2256,8 +2256,7 @@ class Dataset:
                     if key not in matching_candidates:
                         matching_candidates[key] = tuple(self._choice_resources(connection, choice))
                     for resource_id in matching_candidates[key]:
-                        if resource_id not in resources:
-                            resources[resource_id] = self._record(connection, "resources", resource_id)
+                        resource_ids.add(resource_id)
                         candidates.add(resource_id)
                         edge = {"source": f"resource:{resource_id}", "target": f"process:{id}",
                                 "role": slot["role"], "slot_index": slot_index, "choice_index": choice_index}
@@ -2266,8 +2265,7 @@ class Dataset:
             input_slots[id] = slots
             for output in record["outputs"]:
                 resource_id = output["resource_id"]
-                if resource_id not in resources:
-                    resources[resource_id] = self._record(connection, "resources", resource_id)
+                resource_ids.add(resource_id)
                 edge = {"source": f"process:{id}", "target": f"resource:{resource_id}", "role": "output"}
                 edges[_json(edge)] = edge
             return True
@@ -2302,10 +2300,24 @@ class Dataset:
         source_ids = {}
         generation_only = set()
         rule_only = set()
+        # A single alternative slot may expand to thousands of matching resources.
+        # Share the same set of keys across the two indexed reads.
+        requested = (_json(sorted(resource_ids)),)
+        rows = connection.execute("""SELECT id,payload FROM records WHERE collection='resources'
+            AND id IN (SELECT value FROM json_each(?))""", requested)
+        resources = {rid: json.loads(payload) for rid, payload in rows}
+        if len(resources) != len(resource_ids):
+            raise DatasetError(f"Unknown resources ID: {min(resource_ids - resources.keys())}")
+        rows = connection.execute("""SELECT DISTINCT links.resource_id,records.payload
+            FROM source_outputs links JOIN records ON records.id=links.source_id
+            WHERE records.collection='sources' AND links.resource_id IN (SELECT value FROM json_each(?))
+            ORDER BY links.resource_id,records.id""", requested)
+        sources_by_resource = {}
+        for rid, payload in rows:
+            sources_by_resource.setdefault(rid, []).append(json.loads(payload))
         unresolved_boundaries = self._unresolved_producer_ids(connection, resources)
         for resource_id in resources:
-            rows = connection.execute("SELECT DISTINCT payload FROM records JOIN source_outputs ON source_outputs.source_id=records.id WHERE collection='sources' AND resource_id=? ORDER BY records.id", (resource_id,))
-            sources = [json.loads(row[0]) for row in rows]
+            sources = sources_by_resource.get(resource_id, ())
             source_ids[resource_id] = [source["id"] for source in sources]
             inventory_sources = [source for source in sources if any(
                 output['resource_id'] == resource_id
@@ -2356,7 +2368,7 @@ class Dataset:
                 leaf["reason"] = "A cycle needs an external acquisition source or an explicit supplied seed"
             elif resource_id in generation_only and leaf['status'] == 'unresolved':
                 leaf['reason'] = 'Configured generation describes a world block, not a captured inventory acquisition or mining drop'
-            elif resource_id in unresolved_outputs | unresolved_boundaries and leaf["status"] == "unresolved":
+            elif (resource_id in unresolved_outputs or resource_id in unresolved_boundaries) and leaf["status"] == "unresolved":
                 leaf["reason"] = "Producer inputs, matching or outputs are unresolved"
             leaves.append(leaf)
         from .flow_index import path_details
