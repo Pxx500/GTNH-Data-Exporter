@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import math
@@ -20,6 +19,9 @@ from fractions import Fraction
 from heapq import heappop, heappush
 from itertools import product
 from pathlib import Path
+
+from .artifacts import verified_lines
+from .matching import accounting_key, choice_resources, consumes
 
 COLLECTIONS = ("resources", "groups", "processes", "sources", "environments", "coverage")
 TRACE_DEFAULTS = {'max_depth': 64, 'max_processes': 5000, 'max_paths': 20, 'max_extra_steps': 64,
@@ -99,6 +101,7 @@ class Dataset:
 
     @classmethod
     def import_snapshot(cls, source: str | Path, database: str | Path) -> Dataset:
+        from .flow_index import index_path
         source, database = Path(source).resolve(), Path(database).resolve()
         try:
             manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"), parse_constant=cls._invalid_constant)
@@ -106,43 +109,41 @@ class Dataset:
         except (OSError, ValueError, TypeError) as exc:
             raise DatasetError(f"Invalid manifest: {exc}") from exc
         database.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix=f".{database.name}.", suffix=".tmp", dir=database.parent)
-        os.close(descriptor)
-        temporary = Path(temporary)
+        try:
+            with tempfile.TemporaryDirectory(prefix='.import-', dir=database.parent) as staging:
+                temporary = Path(staging) / database.name
+                cls._build_database(source, manifest, temporary)
+                candidate = cls(temporary)
+                if candidate.rebuild_flow_index()['status'] != 'ready':
+                    raise DatasetError('Prepared flow index failed verification')
+                # The only activation point is the canonical rename. Until then
+                # readers keep resolving their graph through the old manifest.
+                os.replace(index_path(candidate), index_path(candidate, database))
+                os.replace(temporary, database)
+        except (OSError, ValueError, TypeError, sqlite3.Error, EOFError) as exc:
+            raise DatasetError(f"Invalid snapshot: {exc}") from exc
+        return cls(database)
+
+    @classmethod
+    def _build_database(cls, source, manifest, temporary):
         connection = sqlite3.connect(temporary)
         try:
             cls._create_schema(connection)
             connection.execute("INSERT INTO metadata VALUES('manifest',?)", (_json(manifest),))
             for collection in COLLECTIONS:
                 filename = f"{collection}.jsonl.gz"
-                file = source / filename
                 expected = manifest["files"][filename]
-                with file.open("rb") as stream:
-                    if hashlib.file_digest(stream, "sha256").hexdigest() != expected["sha256"]:
-                        raise DatasetError(f"{filename}: checksum mismatch")
-                count = 0
-                with gzip.open(file, "rt", encoding="utf-8") as stream:
-                    for count, line in enumerate(stream, 1):
-                        try:
-                            record = json.loads(line, parse_constant=cls._invalid_constant)
-                            cls._validate_record(collection, record)
-                            cls._insert_record(connection, collection, record)
-                        except (ValueError, TypeError, KeyError, sqlite3.Error) as exc:
-                            raise DatasetError(f"{filename}:{count}: {exc}") from exc
-                if count != expected["records"]:
-                    raise DatasetError(f"{filename}: record count mismatch ({count} != {expected['records']})")
+                for count, line in verified_lines(source / filename, expected):
+                    try:
+                        record = json.loads(line, parse_constant=cls._invalid_constant)
+                        cls._validate_record(collection, record)
+                        cls._insert_record(connection, collection, record)
+                    except (ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+                        raise DatasetError(f"{filename}:{count}: {exc}") from exc
             cls._validate_references(connection)
             connection.commit()
-            connection.close()
-            os.replace(temporary, database)
-        except (OSError, ValueError, TypeError, sqlite3.Error, EOFError) as exc:
-            raise DatasetError(f"Invalid snapshot: {exc}") from exc
         finally:
             connection.close()
-            temporary.unlink(missing_ok=True)
-        dataset = cls(database)
-        dataset.rebuild_flow_index()
-        return dataset
 
     def flow_index_status(self):
         """Inspect the derived flow index without changing the canonical snapshot."""
@@ -268,6 +269,8 @@ class Dataset:
             if not isinstance(record["members"], list) or any(not isinstance(id, str) or not id for id in record["members"]):
                 raise DatasetError("members must be resource IDs")
         elif collection == "processes":
+            if not isinstance(record['family'], str) or not record['family']:
+                raise DatasetError('process family must be a nonempty string')
             if record["executable"] not in (True, False, None) or (record["executable"] is not None and not isinstance(record["executable"], bool)):
                 raise DatasetError("executable must be boolean or null")
             if not isinstance(record["conditions"], dict) or not isinstance(record["inputs"], list):
@@ -439,6 +442,25 @@ class Dataset:
                     raise DatasetError('Small ore rule candidates must reference item resources')
 
     @staticmethod
+    def _validate_lookup_counts(connection, counts):
+        """A missing lookup row leaves no dangling reference to detect."""
+        expected = {'resources': counts['resources'],
+                    'search': sum(counts[c] for c in ('resources', 'processes', 'environments'))}
+        for table, collection, field in (
+                ('members', 'groups', 'members'), ('outputs', 'processes', 'outputs'),
+                ('source_outputs', 'sources', 'outputs'), ('source_environments', 'sources', 'environment_ids')):
+            expected[table] = connection.execute(
+                'SELECT COALESCE(SUM(json_array_length(payload, ?)), 0) FROM records WHERE collection=?',
+                ('$.' + field, collection)).fetchone()[0]
+        expected['inputs'] = connection.execute("""
+            SELECT COALESCE(SUM(json_array_length(slot.value, '$.choices')), 0)
+            FROM records, json_each(records.payload, '$.inputs') AS slot WHERE collection='processes'
+        """).fetchone()[0]
+        for table, count in expected.items():
+            if connection.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] != count:
+                raise DatasetError(f'{table}: lookup row count mismatch in copied database')
+
+    @staticmethod
     def _create_schema(connection):
         connection.executescript("""
             CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -550,7 +572,7 @@ class Dataset:
                 clause = "json_extract(payload,'$.kind')=?" if kind else "1"
                 page = self._page(connection, "resources", clause + ' AND ' + scoped_clause,
                     ((kind,) if kind else ()) + scoped_values, offset=offset, limit=limit)
-                return self._acquisition_page(connection, page)
+                return self._acquisition_page(connection, page, scope, scoped_clause, scoped_values)
             alternatives = self._resource_search_terms(connection, tokens)
             expression = " AND ".join("(" + " OR ".join(f'"{word}"*' for word in sorted(words)) + ")" for words in alternatives)
             clause = "search MATCH ? AND search.collection='resources'"
@@ -572,27 +594,32 @@ class Dataset:
             rows = connection.execute(f"""SELECT records.payload FROM {tables} WHERE {clause}
                 ORDER BY resource_search_rank(resources.id,resources.registry_name,json_extract(records.payload,'$.display_name'),search.text),resource_acquisition_rank(resources.id),resources.id
                 LIMIT ? OFFSET ?""", (*parameters, limit, offset))
-            return self._acquisition_page(connection, {"snapshot_id": self.snapshot_id, "items": [json.loads(row[0]) for row in rows], "total": total, "offset": offset, "limit": limit})
+            return self._acquisition_page(connection, {"snapshot_id": self.snapshot_id, "items": [json.loads(row[0]) for row in rows], "total": total, "offset": offset, "limit": limit}, scope, scoped_clause, scoped_values)
 
-    def _acquisition_page(self, connection, page):
+    def _acquisition_page(self, connection, page, scope, scoped_clause, scoped_values):
         from .acquisition import summarize_acquisition
         ids = [item['id'] for item in page['items']]
+        scope_key = _json({key: sorted(set(values)) for key, values in (scope or {}).items() if values})
         facts = {}
         with self._acquisition_lock:
             for id in ids:
-                if id in self._acquisition_cache:
-                    self._acquisition_cache.move_to_end(id)
-                    facts[id] = self._acquisition_cache[id]
+                key = (scope_key, id)
+                if key in self._acquisition_cache:
+                    self._acquisition_cache.move_to_end(key)
+                    facts[id] = self._acquisition_cache[key]
         missing = [id for id in ids if id not in facts]
         if missing:
-            analysis = summarize_acquisition(connection, missing, snapshot_id=self.snapshot_id)
+            excluded = {row[0] for row in connection.execute("SELECT id FROM records WHERE collection='resources' AND NOT (" + scoped_clause + ')', scoped_values)} if scoped_values else set()
+            analysis = summarize_acquisition(connection, missing, snapshot_id=self.snapshot_id,
+                excluded_resources=excluded, excluded_families=set((scope or {}).get('excluded_family_ids', [])))
             facts.update(analysis['resources'])
             with self._acquisition_lock:
                 for id in missing:
                     fact = facts[id]
                     if not fact['provenance']['initial_processing']['limit_reasons']:
-                        self._acquisition_cache[id] = fact
-                        self._acquisition_cache.move_to_end(id)
+                        key = (scope_key, id)
+                        self._acquisition_cache[key] = fact
+                        self._acquisition_cache.move_to_end(key)
                 while len(self._acquisition_cache) > 1024:
                     self._acquisition_cache.popitem(last=False)
         for item in page['items']:
@@ -619,18 +646,22 @@ class Dataset:
                 raise DatasetError(f'{key} must be an array of nonempty strings')
             if len(entries) > 1000:
                 raise DatasetError(f'{key} exceeds 1000 entries')
-            for entry in sorted(set(entries)):
-                if key == 'excluded_resource_ids':
+            entries = sorted(set(entries))
+            if key == 'excluded_resource_ids':
+                for entry in entries:
                     self._record(connection, 'resources', entry)
-                    clauses.append('id != ?')
-                    values += (entry,)
-                elif key == 'excluded_group_ids':
+                if entries:
+                    clauses.append('id NOT IN (SELECT value FROM json_each(?))')
+                    values += (_json(entries),)
+            elif key == 'excluded_group_ids':
+                for entry in entries:
                     self._record(connection, 'groups', entry)
-                    clauses.append('id NOT IN (SELECT resource_id FROM members WHERE group_id=?)')
-                    values += (entry,)
-                elif key == 'excluded_namespaces':
-                    clauses.append("substr(json_extract(payload,'$.registry_name'),1,instr(json_extract(payload,'$.registry_name'),':')-1) != ?")
-                    values += (entry,)
+                if entries:
+                    clauses.append('id NOT IN (SELECT resource_id FROM members WHERE group_id IN (SELECT value FROM json_each(?)))')
+                    values += (_json(entries),)
+            elif key == 'excluded_namespaces' and entries:
+                clauses.append("substr(json_extract(payload,'$.registry_name'),1,instr(json_extract(payload,'$.registry_name'),':')-1) NOT IN (SELECT value FROM json_each(?))")
+                values += (_json(entries),)
         return ' AND '.join(clauses), values
 
     def find_resource_groups(self, *, q='', limit=20, offset=0):
@@ -653,8 +684,12 @@ class Dataset:
             return {'snapshot_id': self.snapshot_id, 'namespaces': namespaces, 'families': families,
                     'unknown_namespace_count': fluid_unknown}
 
+    def _profile_path(self):
+        key = hashlib.sha256(self.snapshot_id.encode('utf-8')).hexdigest()[:32]
+        return self.path.with_name(f'{self.path.name}.{key}.boundary-profiles.json')
+
     def _profiles(self):
-        path = self.path.with_name(self.path.name + '.boundary-profiles.json')
+        path = self._profile_path()
         with self._connect():
             pass
         if not path.exists():
@@ -677,7 +712,7 @@ class Dataset:
         raise DatasetError(f'Unknown boundary profile: {profile_id}')
 
     def _write_profile(self, profile_id, profile, expected_revision):
-        path = self.path.with_name(self.path.name + '.boundary-profiles.json')
+        path = self._profile_path()
         lock = path.with_suffix(path.suffix + '.lock')
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -796,7 +831,6 @@ class Dataset:
                     pid = row['id']
                     if pid in checked:
                         continue
-                    checked.add(pid)
                     examined += 1
                     work += 1
                     if work > work_limit:
@@ -805,6 +839,7 @@ class Dataset:
                     p = json.loads(row['payload'])
                     if not any(o['resource_id'] == rid and self._positive_output(o) for o in p['outputs']):
                         continue
+                    checked.add(pid)
                     if any(o['resource_id'] not in allowed for o in p['outputs']):
                         exclude('output_resource_scope', pid)
                         continue
@@ -825,7 +860,7 @@ class Dataset:
                     if set(selections.get(pid, {})) - {str(si) for si in range(len(p['inputs']))}:
                         raise DatasetError('Unknown network input slot')
                     for si, slot in enumerate(p['inputs']):
-                        available = []
+                        available, effects = [], set()
                         requested = selections.get(pid, {}).get(str(si))
                         if requested is not None and (not isinstance(requested, dict) or set(requested) != {'choice_index', 'resource_id'} or type(requested['choice_index']) is not int or not isinstance(requested['resource_id'], str)):
                             raise DatasetError('Invalid network input selection')
@@ -835,7 +870,7 @@ class Dataset:
                             key = _json({'id': c.get('resource_id'), 'match': c['match']})
                             if key not in choice_cache:
                                 m = c['match']
-                                choice_cache[key] = self._choice_resources(connection, c) if m['mode'] != 'native_unknown' and (m['mode'] not in ('unified', 'ore_dict') or m.get('group_id')) else []
+                                choice_cache[key] = choice_resources(connection, c) if m['mode'] != 'native_unknown' and (m['mode'] not in ('unified', 'ore_dict') or m.get('group_id')) else []
                                 work += len(choice_cache[key])
                             for concrete in choice_cache[key]:
                                 if requested is not None and concrete != requested['resource_id']:
@@ -843,7 +878,10 @@ class Dataset:
                                 if concrete not in allowed:
                                     exclude('resource_scope', concrete)
                                     continue
-                                available.append({'choice_index': ci, 'resource_id': concrete})
+                                effect = accounting_key(slot, c, concrete)
+                                if effect not in effects:
+                                    effects.add(effect)
+                                    available.append({'choice_index': ci, 'resource_id': concrete})
                         if requested is not None and not available:
                             raise DatasetError('Selected network input does not match its declared predicate or scope')
                         if not available:
@@ -962,9 +1000,10 @@ class Dataset:
             raise DatasetError(str(exc)) from exc
         result.update(snapshot_id=self.snapshot_id, target_id=target_id, target_amount=amount,
                       allowed_feed_ids=discovery['allowed_feed_ids'], primary_feed_id=primary_feed_id,
-                      discovery=discovery, coverage_complete=discovery['coverage_complete'] and result.get('search', {}).get('complete', False),
+                      discovery=discovery, coverage_complete=(discovery['coverage_complete'] and result['search']['complete']
+                                         and not result['exclusions']),
                       execution_scope='stoichiometric_witness_not_machine_or_condition_certification')
-        if not discovery['coverage_complete'] and result['status'] == 'infeasible':
+        if not result['coverage_complete'] and result['status'] == 'infeasible':
             result['status'] = 'incomplete'
         return ledger_json(result)
 
@@ -1081,8 +1120,11 @@ class Dataset:
         ids = [r['id'] for r in discovery['resources']]
         known = set()
         with self._connect() as connection:
+            clause, values = self._scope_clause(connection, scope)
+            excluded = {row[0] for row in connection.execute("SELECT id FROM records WHERE collection='resources' AND NOT (" + clause + ')', values)} if values else set()
             summary = summarize_acquisition(connection, [resource_id], snapshot_id=self.snapshot_id,
-                include_source_details=True)
+                include_source_details=True, excluded_resources=excluded,
+                excluded_families=set((scope or {}).get('excluded_family_ids', [])))
             for offset in range(0, len(ids), 500):
                 batch = ids[offset:offset + 500]
                 rows = connection.execute("SELECT DISTINCT payload FROM records WHERE collection='sources' AND id IN (SELECT source_id FROM source_outputs WHERE resource_id IN (" + ','.join('?' for _ in batch) + '))', batch)
@@ -1544,13 +1586,13 @@ class Dataset:
                         continue
                     for choice in slot["choices"]:
                         match = choice["match"]
-                        if choice["amount"] <= 0 or match["mode"] == "native_unknown":
+                        if not consumes(slot, choice) or match["mode"] == "native_unknown":
                             continue
                         if match["mode"] in ("ore_dict", "unified") and not match.get("group_id"):
                             continue
                         key = _json({"resource_id": choice.get("resource_id"), "match": match})
                         if key not in choices:
-                            candidates = self._choice_resources(connection, choice)
+                            candidates = choice_resources(connection, choice)
                             search["expansion_work"] += len(candidates)
                             if search["expansion_work"] > search["work_limit"]:
                                 reasons.add("search_work_limit")
@@ -1739,12 +1781,12 @@ class Dataset:
                 return ids
             for choice in slot['choices']:
                 match = choice['match']
-                if (choice['amount'] <= 0 or match['mode'] == 'native_unknown'
+                if (not consumes(slot, choice) or match['mode'] == 'native_unknown'
                         or match['mode'] in ('unified', 'ore_dict') and not match.get('group_id')):
                     continue
                 key = _json({'resource_id': choice.get('resource_id'), 'match': match})
                 if key not in choices:
-                    choices[key] = set(self._choice_resources(connection, choice)) - excluded
+                    choices[key] = set(choice_resources(connection, choice)) - excluded
                     search['expansion_work'] += len(choices[key])
                 if search['expansion_work'] > search['work_limit']:
                     reasons.add('search_work_limit')
@@ -2254,7 +2296,7 @@ class Dataset:
                 for choice_index, choice in enumerate(slot["choices"]):
                     key = _json({'resource_id': choice.get('resource_id'), 'match': choice['match']})
                     if key not in matching_candidates:
-                        matching_candidates[key] = tuple(self._choice_resources(connection, choice))
+                        matching_candidates[key] = tuple(choice_resources(connection, choice))
                     for resource_id in matching_candidates[key]:
                         resource_ids.add(resource_id)
                         candidates.add(resource_id)
@@ -2428,8 +2470,8 @@ class Dataset:
             selections = {pid: {} for pid in pids}
             for (pid, si, _), (ci, rid) in zip(slots, assignment):
                 selections[pid][si] = {'choice_index': ci, 'resource_id': rid}
-            if any(not any(slot['role'] == 'consume' and selections[record['id']][si]['resource_id'] == rids[i]
-                           and slot['choices'][selections[record['id']][si]['choice_index']]['amount'] > 0
+            if any(not any(selections[record['id']][si]['resource_id'] == rids[i]
+                           and consumes(slot, slot['choices'][selections[record['id']][si]['choice_index']])
                            for si, slot in enumerate(record['inputs'])) for i, record in enumerate(records)):
                 continue
             work['matching_rows'] += row_count
@@ -2745,45 +2787,6 @@ class Dataset:
                                                        'Resolve exact resource IDs in the same snapshot for full records.')
         return dict(result, resources=resources, edges=edges, leaves=leaves, presentation=presentation)
 
-    def _choice_resources(self, connection, choice, *, limit=None):
-        match = choice["match"]
-        limit_clause = '' if limit is None else ' LIMIT ?'
-        if match["mode"] in ("ore_dict", "unified") and match.get("group_id"):
-            nbt_clause, values = "", (match["group_id"],)
-            if match.get("nbt_sensitive") is True:
-                if choice.get("resource_id") is not None:
-                    anchor = self._record(connection, "resources", choice["resource_id"])
-                    nbt_clause = " AND candidate.nbt=?"
-                    values += (_json(anchor["nbt"]),)
-                else:
-                    nbt_clause = " AND candidate.nbt=member.nbt"
-            if limit is not None:
-                values += (limit,)
-            return [row[0] for row in connection.execute("""
-                SELECT DISTINCT candidate.id FROM members
-                JOIN resources member ON member.id=members.resource_id
-                JOIN resources candidate ON candidate.kind=member.kind AND candidate.registry_name=member.registry_name
-                    AND (member.metadata IS candidate.metadata OR member.metadata=32767)
-                WHERE members.group_id=?
-            """ + nbt_clause + " ORDER BY candidate.id" + limit_clause, values)]
-        resource_id = choice.get("resource_id")
-        if resource_id is None:
-            return []
-        if match["mode"] == "wildcard" or (match["mode"] == "exact" and match.get("nbt_sensitive") is False):
-            anchor = self._record(connection, "resources", resource_id)
-            clause = "kind=? AND registry_name=?"
-            values = (anchor["kind"], anchor["registry_name"])
-            if match["mode"] == "exact":
-                clause += " AND metadata IS ?"
-                values += (anchor["metadata"],)
-            if match.get("nbt_sensitive", True):
-                clause += " AND nbt=?"
-                values += (_json(anchor["nbt"]),)
-            if limit is not None:
-                values += (limit,)
-            return [row[0] for row in connection.execute("SELECT id FROM resources WHERE " + clause + " ORDER BY id" + limit_clause, values)]
-        return [resource_id]
-
     def _selected_path(self, connection, path, selections, preferred_input=None, *, captured=None):
         if not isinstance(path, dict) or set(path) != {'resource_ids', 'process_ids'}:
             raise DatasetError('main_path must contain resource_ids and process_ids')
@@ -2812,19 +2815,19 @@ class Dataset:
             flow_slots = 0
             unresolved_flow = False
             for slot_index, slot in enumerate(raw['inputs']):
-                candidates = [set(self._choice_resources(connection, c) if captured is None else captured['matching_candidates'][
+                candidates = [set(choice_resources(connection, c) if captured is None else captured['matching_candidates'][
                                 _json({'resource_id': c.get('resource_id'), 'match': c['match']})]) if c['match']['mode'] != 'native_unknown'
                               and (c['match']['mode'] not in ('unified', 'ore_dict') or c['match'].get('group_id')) else set()
                               for c in slot['choices']]
                 requested = selections.get(id, {}).get(str(slot_index), selections.get(id, {}).get(slot_index))
-                flow_matches = [i for i, c in enumerate(slot['choices']) if slot['role'] == 'consume'
-                                and c['amount'] > 0 and previous in candidates[i]]
+                flow_matches = [i for i, c in enumerate(slot['choices']) if consumes(slot, c)
+                                and previous in candidates[i]]
                 if requested is None:
-                    if len(flow_matches) == 1:
+                    if len({accounting_key(slot, slot['choices'][i], previous) for i in flow_matches}) == 1:
                         requested = {'choice_index': flow_matches[0], 'resource_id': previous}
                     elif not flow_matches and preferred_input is not None and slot['role'] == 'consume':
-                        matches = [i for i, c in enumerate(slot['choices']) if c['amount'] > 0 and preferred_input in candidates[i]]
-                        if len(matches) == 1:
+                        matches = [i for i, c in enumerate(slot['choices']) if consumes(slot, c) and preferred_input in candidates[i]]
+                        if len({accounting_key(slot, slot['choices'][i], preferred_input) for i in matches}) == 1:
                             requested = {'choice_index': matches[0], 'resource_id': preferred_input}
                     if requested is None and len(slot['choices']) == 1 and slot['choices'][0]['match']['mode'] == 'exact':
                         requested = {'choice_index': 0, 'resource_id': slot['choices'][0].get('resource_id')}
@@ -2843,7 +2846,7 @@ class Dataset:
                     raise DatasetError(f'No captured resource {rid}')
                 if rid not in candidates[ci]:
                     raise DatasetError(f'{rid} does not match {id} input slot {slot_index}')
-                if slot['role'] == 'consume' and slot['choices'][ci]['amount'] > 0 and rid == previous:
+                if consumes(slot, slot['choices'][ci]) and rid == previous:
                     flow_slots += 1
                 selected[id][str(slot_index)] = dict(requested)
                 narrowed_choice = dict(slot['choices'][ci], resource_id=rid,
@@ -3190,23 +3193,26 @@ class Dataset:
                     concrete = json.loads(_json(record))
                     carries_input = False
                     for si, slot in enumerate(record['inputs']):
-                        resolved = []
+                        resolved = {}
+                        requested = selections.get(pid, {}).get(str(si), selections.get(pid, {}).get(si))
                         for ci, choice in enumerate(slot['choices']):
                             match = choice['match']
                             key = _json({'resource_id': choice.get('resource_id'), 'match': match})
                             if key not in choices:
-                                choices[key] = (self._choice_resources(connection, choice) if match['mode'] != 'native_unknown'
+                                choices[key] = (choice_resources(connection, choice) if match['mode'] != 'native_unknown'
                                                 and (match['mode'] not in ('unified', 'ore_dict') or match.get('group_id')) else [])
                                 work += len(choices[key])
                             if work > work_limit:
                                 reasons.add('candidate_work_limit')
                                 break
                             for rid in choices[key]:
-                                resolved.append(dict(choice, resource_id=rid, match={'mode': 'exact', 'nbt_sensitive': True},
-                                                     declared_choice_index=ci))
-                            if slot['role'] == 'consume' and choice['amount'] > 0 and resource_id in choices[key]:
+                                effect = accounting_key(slot, choice, rid)
+                                if effect not in resolved or requested == {'choice_index': ci, 'resource_id': rid}:
+                                    resolved[effect] = dict(choice, resource_id=rid,
+                                        match={'mode': 'exact', 'nbt_sensitive': True}, declared_choice_index=ci)
+                            if consumes(slot, choice) and resource_id in choices[key]:
                                 carries_input = True
-                        concrete['inputs'][si]['choices'] = resolved
+                        concrete['inputs'][si]['choices'] = list(resolved.values())
                     if 'candidate_work_limit' in reasons:
                         break
                     if not carries_input:
@@ -3257,9 +3263,8 @@ class Dataset:
                                 max_paths=max_paths, max_states=max_states)
             for witness in result['witnesses']:
                 for step in witness['steps']:
-                    for si, selection in step.get('selections', {}).items():
-                        choice = records[step['process_id']]['inputs'][int(si)]['choices'][selection['choice_index']]
-                        selection['choice_index'] = choice['declared_choice_index']
+                    step['selections'] = {str(si): dict(requested)
+                                          for si, requested in selections.get(step['process_id'], {}).items()}
             result.update(snapshot_id=self.snapshot_id, start_id=start_id, tier_filter=filters,
                           recipe_tiers=[self._recipe_tier(raw[id]) for id in sorted(raw)],
                           candidate_search={'examined_resources': examined, 'discovered_resources': len(visited),

@@ -1,6 +1,8 @@
 import tempfile
 import unittest
 import json
+import os
+from unittest.mock import patch
 from copy import deepcopy
 from pathlib import Path
 
@@ -591,6 +593,98 @@ class DatasetTests(unittest.TestCase):
             Dataset.import_snapshot(replacement, database)
         self.assertEqual(dataset.status()["snapshot_id"], "original")
         self.assertEqual(Dataset(database).get_resource("kept")["item"]["id"], "kept")
+
+    def test_import_reads_the_stream_it_verified_even_if_the_source_changes(self):
+        import gzip
+        original = snapshot(self.root / 'verified', resources=[resource('verified')])
+        other = snapshot(self.root / 'different', resources=[resource('different')])
+        open_gzip = gzip.open
+        path = original / 'resources.jsonl.gz'
+
+        def replace_before_decode(stream, *args, **kwargs):
+            if not replace_before_decode.changed:
+                replace_before_decode.changed = True
+                os.replace(other / path.name, path)
+            return open_gzip(stream, *args, **kwargs)
+
+        replace_before_decode.changed = False
+        with patch('gzip.open', side_effect=replace_before_decode):
+            db = Dataset.import_snapshot(original, self.root / 'verified.sqlite')
+        self.assertTrue(replace_before_decode.changed)
+        self.assertEqual(db.get_resource('verified')['item']['id'], 'verified')
+
+    def test_import_publishes_only_after_preparing_a_matching_graph(self):
+        database = self.root / 'index.sqlite'
+        original = snapshot(self.root / 'first', id='A', resources=[resource('a'), resource('b')],
+                            processes=[process('ab', [slot(choice('a'))], ['b'])])
+        first = Dataset.import_snapshot(original, database)
+        first.save_boundary_profile('one', name='A only', base_resource_ids=['a'])
+        old_graph = Path(first.flow_index_status()['database'])
+        old_bytes = old_graph.read_bytes()
+        second = snapshot(self.root / 'second', id='B', resources=[resource('c')])
+        replace = os.replace
+        for stage in ('graph', 'canonical'):
+            def fail_publication(src, dst):
+                dst = Path(dst)
+                if dst.parent == database.parent and (dst == database) == (stage == 'canonical'):
+                    raise PermissionError('publication refused')
+                return replace(src, dst)
+            with self.subTest(stage=stage), patch('os.replace', side_effect=fail_publication):
+                with self.assertRaisesRegex(DatasetError, 'publication refused'):
+                    Dataset.import_snapshot(second, database)
+            self.assertEqual(Dataset(database).snapshot_id, 'A')
+            self.assertEqual(old_graph.read_bytes(), old_bytes)
+            self.assertEqual(first.get_boundary_profile('one')['item']['name'], 'A only')
+            self.assertEqual(first.trace_processes(start_id='a', target_id='b',
+                path_selection='material')['route']['status'], 'found')
+        first.shutdown_trace_searches()
+        current = Dataset.import_snapshot(second, database)
+        self.assertEqual(current.list_boundary_profiles()['items'], [])
+        current.save_boundary_profile('one', name='B only', base_resource_ids=['c'])
+        self.assertEqual(current.flow_index_status()['status'], 'ready')
+        restored = Dataset.import_snapshot(original, database)
+        self.assertEqual(restored.get_boundary_profile('one')['item']['name'], 'A only')
+
+    def test_loop_witnesses_keep_original_selections_after_group_expansion(self):
+        group = {'id': 'G', 'name': 'G', 'kind': 'ore_dict', 'members': ['V', 'W'], 'provenance': {}}
+        records = [process('open', [slot(choice('V', 'ore_dict', group='G'), choice('S'))], ['X'])]
+        records.extend(process(pid, [slot(choice('X'))], ['S']) for pid in ('one', 'two'))
+        db = Dataset.import_snapshot(snapshot(self.root / 'cycle', resources=[resource(i) for i in 'VWSX'],
+            groups=[group], processes=records), self.root / 'index.sqlite')
+        requested = {'0': {'choice_index': 1, 'resource_id': 'S'}}
+        result = db.find_loops(start_id='S', selections={'open': requested}, max_paths=2)
+        self.assertEqual([w['steps'][0]['selections'] for w in result['witnesses']], [requested, requested])
+
+    def test_equivalent_group_and_literal_account_once_and_keep_explicit_indices(self):
+        recipe = process('open', [slot(choice('A', 'ore_dict', group='G'), choice('A'))], ['B'])
+        db = Dataset.import_snapshot(snapshot(self.root / 'overlap', resources=[resource(i) for i in 'AB'],
+            groups=[{'id': 'G', 'name': 'G', 'kind': 'ore_dict', 'members': ['A'], 'provenance': {}}],
+            processes=[recipe, process('close', [slot(choice('B'))], ['A'])]), self.root / 'index.sqlite')
+        self.assertEqual(len(db.find_loops(start_id='A')['witnesses']), 1)
+        requested = {'0': {'choice_index': 1, 'resource_id': 'A'}}
+        witness = db.find_loops(start_id='A', selections={'open': requested})['witnesses'][0]
+        self.assertEqual(witness['steps'][0]['selections'], requested)
+        self.assertEqual(len(db.get_process('open')['item']['inputs'][0]['choices']), 2)
+
+    def test_solver_exclusion_prevents_unqualified_infeasibility(self):
+        producer = process('fx', [slot(choice('F'))], ['X'])
+        producer['eu_per_tick'] = None
+        db = Dataset.import_snapshot(snapshot(self.root / 'energy', resources=[resource(i) for i in 'FGTX'],
+            processes=[producer, process('benchmark', [slot(choice('F')), slot(choice('X'))], ['T']),
+                       process('gt', [slot(choice('G'))], ['T'])]), self.root / 'index.sqlite')
+        result = db.plan_network('T', allowed_feed_ids=['F', 'G'], primary_feed_id='F',
+                                 objective='nominal_eu', timeout_seconds=30)
+        self.assertEqual(result['status'], 'incomplete', result['exclusions'])
+        self.assertFalse(result['coverage_complete'])
+
+    def test_zero_chance_coproduct_does_not_hide_a_required_precursor(self):
+        precursor = process('precursor', [slot(choice('F'))], ['X', 'T'])
+        precursor['outputs'][1]['chance']['numerator'] = 0
+        db = Dataset.import_snapshot(snapshot(self.root / 'chain', resources=[resource(i) for i in 'FXT'],
+            processes=[precursor, process('final', [slot(choice('X'))], ['T'])]), self.root / 'index.sqlite')
+        result = db.plan_network('T', allowed_feed_ids=['F'], timeout_seconds=30)
+        self.assertEqual(result['status'], 'complete', result['search'])
+        self.assertEqual(len(result['solutions'][0]['executions']), 2)
 
     def test_invalid_references_and_counts_do_not_activate(self):
         database = self.root / "dataset.sqlite"

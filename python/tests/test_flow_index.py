@@ -49,6 +49,63 @@ def recovery_fixture(root, *, explicit=True):
 
 
 class FlowIndexTests(unittest.TestCase):
+    def trace_fixture(self, resources, recipes, selection='material', **options):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset = Dataset.import_snapshot(snapshot(root / 'snapshot', resources=resources,
+                processes=recipes), root / 'index.sqlite')
+            try:
+                return dataset.trace_processes(start_id='start', target_id='target',
+                    path_selection=selection, **options)
+            finally:
+                dataset.shutdown_trace_searches()
+
+    def test_slow_target_requirement_keeps_a_result_slot_across_rounds(self):
+        rows = [material('start', 'Iron', ['Fe'])] + [
+            material(i, 'Copper', ['Cu']) for i in ('mid', 'feed', 'target')]
+        recipes = [process(f'direct{i}', [slot(choice('start'))], ['target']) for i in range(3)]
+        recipes += [process('begin', [slot(choice('start'))], ['mid']),
+                    process('finish', [slot(choice('feed'))], ['target'])]
+        recipes += [process(f'make{i}', [slot(choice('mid'))], ['feed']) for i in range(128)]
+        result = self.trace_fixture(rows, recipes, max_paths=3)
+        self.assertEqual(len(result['paths']), 3)
+        self.assertEqual(result['search']['requirement_classes']['represented_classes'], 2)
+        self.assertIn('finish', {p['process_ids'][-1] for p in result['paths']})
+
+    def test_returning_an_intermediate_cannot_hide_a_consuming_path(self):
+        ids = ['start', 'a', 'b', 'c', 'd']
+        rows = [resource(i) for i in ids + ['target']]
+        prefix = [process(a + b, [slot(choice(a))], [b]) for a, b in zip(ids, ids[1:])]
+        for name in ('a-split', 'z-split'):
+            with self.subTest(splitter=name):
+                result = self.trace_fixture(rows, prefix + [
+                    process(name, [slot(choice('d'))], ['target', 'a']),
+                    process('finish', [slot(choice('d'))], ['target'])])
+                self.assertEqual(result['route']['status'], 'found')
+                self.assertEqual(result['route']['process_ids'][-1], 'finish')
+
+    def test_repeated_resource_cannot_hide_a_distinct_consuming_history(self):
+        chain = ['start', 'x', 'a', 'b', 'c', 'd', 'target']
+        direct = [process(a + b, [slot(choice(a))], [b]) for a, b in zip(chain, chain[1:])]
+        result = self.trace_fixture([resource(r) for r in chain + ['y']], direct + [
+            process('split', [slot(choice('a'))], ['target', 'x']),
+            process('by', [slot(choice('b'))], ['y']),
+            process('ya', [slot(choice('y'))], ['a'])])
+        self.assertEqual(result['route']['resource_ids'], chain)
+
+    def test_zero_consumption_cannot_supply_a_spine(self):
+        rows = [resource('start'), resource('target')]
+        for selection in ('material', 'shortest', 'diverse'):
+            for where in ('slot', 'choice', 'override'):
+                with self.subTest(selection=selection, where=where):
+                    ingredient = slot(choice('start'))
+                    owner = ingredient['choices'][0] if where == 'choice' else ingredient
+                    owner['consumption_chance'] = {'numerator': 0, 'denominator': 1}
+                    if where == 'override':
+                        ingredient['choices'][0]['consumption_chance'] = {'numerator': 1, 'denominator': 2}
+                    result = self.trace_fixture(rows, [process('make', [ingredient], ['target'])], selection)
+                    self.assertEqual(bool(result['paths']), where == 'override')
+
     def test_equal_hop_reference_prefers_material_continuity_before_resource_id(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -193,6 +250,10 @@ class FlowIndexTests(unittest.TestCase):
             self.assertEqual(result['search']['hop_reference']['hops'], 2)
             self.assertEqual(result['paths'], [{'resource_ids': ['start', 'middle', 'feed', 'target'],
                 'process_ids': ['middle-maker', 'feed-maker', 'finish']}])
+            with_cycle = self.trace_fixture(rows, recipes + [process('recycle', [slot(choice('target'))],
+                ['target'])], max_paths=1, max_processes=3)
+            self.assertEqual(with_cycle['paths'], result['paths'])
+            self.assertEqual(with_cycle['search']['requirement_classes']['target_jobs'], 1)
             self.assertEqual({p['id']: p for p in result['processes']}, {p['id']: p for p in recipes[1:]})
             self.assertEqual(result['search']['requirement_classes']['represented_classes'], 1)
             self.assertEqual(result['branch_coverage'][0]['path_indices'], [0])
@@ -726,7 +787,7 @@ class FlowIndexTests(unittest.TestCase):
             self.assertEqual(before, dataset.path.read_bytes())
             self.assertEqual(prepared['snapshot_id'], dataset.snapshot_id)
             self.assertEqual(dataset.flow_index_status()['status'], 'ready')
-            self.assertEqual(prepared['analysis_version'], 7)
+            self.assertEqual(prepared['analysis_version'], 8)
             path = Path(prepared['database'])
             with closing(sqlite3.connect(path)) as connection, connection:
                 connection.execute("UPDATE metadata SET value='6' WHERE key='analysis_version'")

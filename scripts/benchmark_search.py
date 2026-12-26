@@ -19,6 +19,7 @@ import sys
 import time
 
 from gtnh_data import Dataset
+from gtnh_data.matching import choice_resources
 
 
 DEFAULT_REQUEST = {'max_depth': 12, 'max_processes': 300, 'max_paths': 8,
@@ -219,7 +220,7 @@ def validate_witness(dataset, case):
                     if slot['role'] != 'consume':
                         continue
                     for choice in slot['choices']:
-                        matches = dataset._choice_resources(connection, choice)
+                        matches = choice_resources(connection, choice)
                         receipt['expanded_choices'] += 1
                         receipt['match_memberships'] += len(matches)
                         if start in matches:
@@ -324,10 +325,10 @@ def run_benchmark(database, manifest_path, output, *, repeats=1, preflight_only=
     manifest = load_manifest(dataset, manifest_path)
     if not manifest['cases']:
         raise ValueError('manifest must contain at least one case')
-    sidecar = database.with_suffix('.flow.sqlite')
+    status = dataset.flow_index_status()
+    sidecar = Path(status['database'])
     if not sidecar.is_file() or manifest['binding'].get('prepared_index_sha256') != sha256(sidecar):
         raise ValueError('prepared sidecar hash binding does not match')
-    status = dataset.flow_index_status()
     if status['status'] != 'ready' or status['snapshot_id'] != manifest['binding']['snapshot_id']:
         raise ValueError('matching prepared index must already be ready')
     output.mkdir(parents=True, exist_ok=False)

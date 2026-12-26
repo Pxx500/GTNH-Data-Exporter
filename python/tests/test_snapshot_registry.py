@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,30 @@ from .artifacts import choice, process, resource, slot, snapshot
 
 
 class SnapshotRegistryTests(unittest.TestCase):
+    def test_partial_copy_does_not_claim_snapshot_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = snapshot(root / 'source', resources=[resource('a'), resource('b')],
+                              processes=[process('ab', [slot(choice('a'))], ['b'])])
+            registry = SnapshotRegistry(root / 'registry')
+            for break_copy, reason in [
+                ("DELETE FROM records WHERE collection='resources' AND id='b'", 'record count'),
+                ("UPDATE outputs SET resource_id='missing'", 'Unresolved resources'),
+                ("DELETE FROM outputs", 'outputs'),
+            ]:
+                db = Dataset.import_snapshot(source, root / 'copy.sqlite')
+                connection = sqlite3.connect(db.path)
+                try:
+                    connection.execute(break_copy)
+                    connection.commit()
+                finally:
+                    connection.close()
+                with self.assertRaisesRegex(DatasetError, reason):
+                    registry.register_snapshot(database_path=str(db.path), name='Broken')
+                self.assertEqual(registry.list_snapshots()['total'], 0)
+            valid = Dataset.import_snapshot(source, root / 'copy.sqlite')
+            self.assertTrue(registry.register_snapshot(database_path=str(valid.path), name='Healthy')['created'])
+
     def test_registration_can_be_retried_after_process_exits_during_publication(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

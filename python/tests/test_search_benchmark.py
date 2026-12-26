@@ -32,7 +32,7 @@ class SearchBenchmarkTests(unittest.TestCase):
             dataset.rebuild_flow_index()
             request = dict(benchmark.DEFAULT_REQUEST, start_id='start', target_id='target', path_selection='material')
             baseline = dataset.trace_processes(**request)
-            dataset.path.with_suffix('.flow.sqlite').unlink()
+            Path(dataset.flow_index_status()['database']).unlink()
             report = benchmark.run_wall_time(dataset, {'name': 'failed', 'request': request},
                                              baseline, root, 'failed', [1, 5, 15])
             self.assertEqual(len(report['checkpoints']), 1)
@@ -103,7 +103,7 @@ class SearchBenchmarkTests(unittest.TestCase):
             baseline = root / 'baseline.json'
             baseline.write_text(json.dumps({'measurement': {'request': request},
                                            'result': dataset.trace_processes(**request)}))
-            sidecar = dataset.path.with_suffix('.flow.sqlite')
+            sidecar = Path(dataset.flow_index_status()['database'])
             case = {'name': 'miniature', 'request': request,
                     'expected': {'witness': {'resource_ids': ['start', 'target'], 'process_ids': ['make']}},
                     'baseline': {'path': 'baseline.json', 'sha256': benchmark.sha256(baseline)}}

@@ -2,6 +2,8 @@
 
 import json
 
+from .matching import choice_resources as resolve_choice, consumes
+
 
 def unification_preferences(connection, resource_ids=None):
     """Read native anchors, without treating alias membership as output replacement."""
@@ -164,7 +166,28 @@ def _native_materials(connection, ids):
     return result
 
 
-def _initial_processing(connection, ids, source_seeds, evidence_limit):
+def _process_in_scope(process, excluded_resources, excluded_families, choice_resources):
+    if process.get('family') in excluded_families or any(
+            output['resource_id'] in excluded_resources for output in process.get('outputs', [])):
+        return False
+    if not excluded_resources:
+        return True
+    for slot in process.get('inputs', []):
+        possible = False
+        for choice in slot.get('choices', []):
+            match = choice['match']
+            if match['mode'] == 'native_unknown' or (match['mode'] in ('unified', 'ore_dict') and not match.get('group_id')):
+                possible = True
+                break
+            if any(rid not in excluded_resources for rid in choice_resources(choice)):
+                possible = True
+                break
+        if not possible:
+            return False
+    return True
+
+
+def _initial_processing(connection, ids, source_seeds, evidence_limit, excluded_resources, excluded_families, choice_resources):
     """At most three native early-processing steps with source and material witnesses.
 
     The witness establishes a possible origin for the main product. It does not
@@ -174,7 +197,6 @@ def _initial_processing(connection, ids, source_seeds, evidence_limit):
     frontier = {rid for rid in ids if rid in materials and materials[rid][1] in _INITIAL_PREFIXES}
     seen = set(frontier)
     edges = {}
-    group_members = {}
     resource_kinds = {}
     limits = set()
     process_count = 0
@@ -182,7 +204,10 @@ def _initial_processing(connection, ids, source_seeds, evidence_limit):
         if not frontier:
             break
         processes = {}
-        families = tuple('gregtech:gt.recipe.' + family for family in _ORE_PROCESSING_TRANSITIONS)
+        families = tuple('gregtech:gt.recipe.' + family for family in _ORE_PROCESSING_TRANSITIONS
+                         if 'gregtech:gt.recipe.' + family not in excluded_families)
+        if not families:
+            break
         for batch in _batches(sorted(frontier)):
             rows = connection.execute("""SELECT DISTINCT records.id,records.payload FROM outputs
                 CROSS JOIN records ON records.collection='processes' AND records.id=outputs.process_id
@@ -194,20 +219,14 @@ def _initial_processing(connection, ids, source_seeds, evidence_limit):
                 process_count += 1
                 p = json.loads(payload)
                 provenance = p.get('provenance', {})
-                if (_interpreted(p) and p.get('outputs') and _positive(p['outputs'][0])
+                if (_process_in_scope(p, excluded_resources, excluded_families, choice_resources)
+                        and _interpreted(p) and p.get('outputs') and _positive(p['outputs'][0])
                         and p['outputs'][0]['resource_id'] in frontier and provenance.get('owner') == 'GTRecipe'
                         and p['family'] == 'gregtech:' + str(provenance.get('map'))):
                     processes[pid] = p
-        choices = [c for p in processes.values() for s in p['inputs'] if s['role'] == 'consume' for c in s['choices']]
-        missing_groups = {c['match']['group_id'] for c in choices if c['match']['mode'] in ('unified', 'ore_dict')
-                          and c['match']['group_id'] not in group_members}
-        for batch in _batches(sorted(missing_groups)):
-            for gid in batch:
-                group_members[gid] = []
-            for gid, rid in connection.execute('SELECT group_id,resource_id FROM members WHERE group_id IN (' + ','.join('?' for _ in batch) + ')', batch):
-                group_members[gid].append(rid)
-        candidates = {c.get('resource_id') for c in choices if c.get('resource_id')}
-        candidates.update(rid for gid in missing_groups for rid in group_members[gid])
+        candidates = {rid for p in processes.values() for slot in p['inputs']
+                      for choice in slot['choices'] if consumes(slot, choice)
+                      for rid in choice_resources(choice) if rid not in excluded_resources}
         if len(candidates | seen) > 10000:
             limits.add('resource_budget')
             break
@@ -221,19 +240,16 @@ def _initial_processing(connection, ids, source_seeds, evidence_limit):
                 continue
             material, _, output_prefix = materials[output]
             transitions = _ORE_PROCESSING_TRANSITIONS[p['family'].removeprefix('gregtech:gt.recipe.')]
-            solid_slots = [s for s in p['inputs'] if s['role'] == 'consume'
-                           and any(resource_kinds.get(c.get('resource_id')) == 'item'
-                               or any(resource_kinds.get(rid) == 'item' for rid in group_members.get(c['match'].get('group_id'), [])) for c in s['choices'])]
+            solid_slots = [slot for slot in p['inputs'] if any(
+                resource_kinds.get(rid) == 'item' and rid not in excluded_resources
+                for choice in slot['choices'] if consumes(slot, choice) for rid in choice_resources(choice))]
             if len(solid_slots) != 1:
                 continue
             for c in solid_slots[0]['choices']:
-                if c.get('amount', 0) <= 0:
+                if not consumes(solid_slots[0], c):
                     continue
-                mode = c['match']['mode']
-                matches = ([c['resource_id']] if mode == 'exact' and c.get('resource_id') else
-                           group_members.get(c['match'].get('group_id'), []) if mode in ('unified', 'ore_dict') else [])
-                for input in matches:
-                    if input not in materials:
+                for input in choice_resources(c):
+                    if input in excluded_resources or input not in materials:
                         continue
                     input_material, _, input_prefix = materials[input]
                     if input_material == material and (input_prefix, output_prefix) in transitions:
@@ -279,7 +295,17 @@ def _initial_processing(connection, ids, source_seeds, evidence_limit):
     return result
 
 
-def summarize_acquisition(connection, resource_ids, *, snapshot_id, evidence_limit=5, include_source_details=False):
+def summarize_acquisition(connection, resource_ids, *, snapshot_id, evidence_limit=5, include_source_details=False,
+                          excluded_resources=(), excluded_families=()):
+    matches = {}
+
+    def choice_resources(choice):
+        key = choice.get('resource_id'), json.dumps(choice['match'], sort_keys=True)
+        if key not in matches:
+            matches[key] = resolve_choice(connection, choice)
+        return matches[key]
+
+    excluded_resources, excluded_families = set(excluded_resources), set(excluded_families)
     ids = tuple(dict.fromkeys(resource_ids))
     if len(ids) > 1000 or not 0 <= evidence_limit <= 50:
         raise ValueError('Acquisition requests support at most 1000 IDs and 0 to 50 evidence examples')
@@ -306,6 +332,8 @@ def summarize_acquisition(connection, resource_ids, *, snapshot_id, evidence_lim
                 fact['source_ids'].append(sid)
         for row in connection.execute("SELECT DISTINCT records.id,records.payload FROM outputs CROSS JOIN records ON records.collection='processes' AND records.id=outputs.process_id WHERE outputs.resource_id IN (" + marks + ') ORDER BY records.id', ids):
             p = json.loads(row[1])
+            if not _process_in_scope(p, excluded_resources, excluded_families, choice_resources):
+                continue
             for rid in {o['resource_id'] for o in p['outputs'] if o['resource_id'] in result['resources'] and o.get('amount', 0) > 0 and (o.get('chance') is None or o['chance'].get('numerator', 0) > 0)}:
                 fact = result['resources'][rid]['acquisition']
                 if p.get('executable') is False or p.get('conditions', {}).get('fake') is True or p.get('conditions', {}).get('enabled') is False:
@@ -326,7 +354,8 @@ def summarize_acquisition(connection, resource_ids, *, snapshot_id, evidence_lim
         acquisition.update(coverage_complete=False, obtainable_proven=False,
             reason='Captured sources and interpreted producers are evidence only. Missing evidence does not prove unobtainability')
     sources, seeds = _source_evidence(connection, ids, evidence_limit, include_source_details)
-    processing = _initial_processing(connection, ids, seeds, evidence_limit)
+    processing = _initial_processing(connection, ids, seeds, evidence_limit,
+        excluded_resources, excluded_families, choice_resources)
     for rid, fact in result['resources'].items():
         world = sources[rid]
         suggested = world['status'] in ('captured_inventory_source', 'mining_rule_candidate_only') or processing[rid]['status'] == 'inferred'

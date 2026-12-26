@@ -94,6 +94,13 @@ class SnapshotRegistry:
                         raise DatasetError('Prepared flow index changed during registration')
                 status = copied.status()
                 manifest = status['manifest']
+                copied._validate_manifest(manifest)
+                for collection, count in status['counts'].items():
+                    if count != manifest['files'][collection + '.jsonl.gz']['records']:
+                        raise DatasetError(f'{collection}: record count mismatch in copied database')
+                with copied._connect() as connection:
+                    copied._validate_references(connection)
+                    copied._validate_lookup_counts(connection, status['counts'])
                 pack = {key: value for key, value in manifest['pack'].items()
                         if value is None or isinstance(value, (str, int, float, bool))}
                 mods = manifest['pack'].get('mods', [])

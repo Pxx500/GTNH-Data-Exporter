@@ -128,7 +128,7 @@ class TraceJobTests(unittest.TestCase):
     def test_worker_failure_releases_job_and_allows_a_new_search(self):
         self.dataset.flow_index_status()
         # A missing prepared index is a real supported failure of material tracing.
-        self.dataset.path.with_suffix('.flow.sqlite').unlink(missing_ok=True)
+        Path(self.dataset.flow_index_status()['database']).unlink(missing_ok=True)
         job = self.wait(self.dataset.start_trace_search(start_id='start', target_id='target'))
         self.assertEqual(job['status'], 'failed', job)
         self.assertIn('index', job['error'].lower())

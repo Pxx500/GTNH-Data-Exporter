@@ -7,7 +7,6 @@ RecipeId API records are inventoried separately, never used as canonical recipes
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
 import json
 import math
@@ -17,6 +16,11 @@ import time
 from collections import Counter, defaultdict
 from fractions import Fraction
 from pathlib import Path
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python' / 'src'))
+
+from gtnh_data.artifacts import verified_lines
 
 GT_HANDLER = 'gregtech.nei.GTNEIDefaultHandler'
 FURNACE_HANDLER = 'codechicken.nei.recipe.FurnaceRecipeHandler'
@@ -69,19 +73,14 @@ def _records(directory, filename, files):
     expected = files.get(filename)
     if not isinstance(expected, dict) or type(expected.get('records')) is not int or expected['records'] < 0:
         raise ComparisonError(f'Missing count/hash declaration for {filename}')
-    path = directory / filename
-    with path.open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != expected.get('sha256'):
-            raise ComparisonError(f'{filename}: checksum mismatch')
-    count = 0
-    with gzip.open(path, 'rt', encoding='utf-8') as stream:
-        for count, line in enumerate(stream, 1):
+    try:
+        for count, line in verified_lines(directory / filename, expected):
             value = json.loads(line)
             if not isinstance(value, dict):
-                raise ComparisonError(f'{filename}:{count}: expected object')
+                raise ValueError(f'{filename}:{count}: expected object')
             yield value
-    if count != expected['records']:
-        raise ComparisonError(f'{filename}: record count mismatch')
+    except ValueError as exc:
+        raise ComparisonError(str(exc)) from exc
 
 
 def _presentation_context(reference, summary, manifest, resources):
@@ -92,10 +91,10 @@ def _presentation_context(reference, summary, manifest, resources):
     if not isinstance(pointer, dict) or not isinstance(pointer.get('sha256'), str):
         raise ComparisonError('Invalid presentation-context.json pointer')
     path = reference / 'presentation-context.json'
-    with path.open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != pointer['sha256']:
-            raise ComparisonError('presentation-context.json: checksum mismatch')
-    metadata = json.loads(path.read_text(encoding='utf-8'))
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != pointer['sha256']:
+        raise ComparisonError('presentation-context.json: checksum mismatch')
+    metadata = json.loads(content)
     if type(metadata.get('schema_version')) is not int or metadata['schema_version'] not in (1, 2, 3):
         raise ComparisonError('Only presentation context schema versions 1, 2 and 3 are mapped')
     if metadata.get('canonical_snapshot_id') != manifest['snapshot_id'] or metadata.get('canonical_pack') != manifest['pack']:
@@ -1032,6 +1031,13 @@ def _catalog_capture(row, profile, manifest, families, domains):
                 status = 'capture_error'
             elif not count:
                 status = 'empty_display'
+        elif not count:
+            if coverage[0].get('details', {}).get('source_status') == 'unavailable':
+                status = 'source_unavailable'
+                proof = coverage[0].get('reason', 'Native source unavailable')
+            else:
+                status = 'empty_native'
+                proof = 'No native declarations captured. This does not establish an empty registry'
         if stats:
             stats['handler_registration_keys'].append(row['registration_key'])
         capture['sources'].append({'family': family, 'domain': domain, 'canonical_records': count,
@@ -1367,6 +1373,8 @@ def inventory_markdown(report):
             ('partially_covered_declarations', 'Partially captured source', 'Some native source declarations are captured. Additional handler sources or variants remain outside that scope.'),
             ('display_only', 'NEI display', 'Observed recipe views only. Custom fields and execution require native verification.'),
             ('empty_display', 'Empty NEI display', 'The all-recipes query returned no views. A native registry may still exist.'),
+            ('empty_native', 'No native declarations', 'The adapter emitted no declarations. See the source observation for registry size.'),
+            ('source_unavailable', 'Source unavailable', 'A required native item or registry was unavailable. No declarations were captured.'),
             ('out_of_scope', 'Outside scope', 'Excluded from the recipe catalog for the reason below.'),
             ('capture_error', 'Incomplete capture', 'The source is identified but a read failed or counts disagree.'),
             ('adapter_missing', 'Confirmed adapter gap', 'The exact native source is known and has no capture adapter. This is not a missing-recipe count.'),

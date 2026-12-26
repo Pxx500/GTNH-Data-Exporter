@@ -231,6 +231,13 @@ class ComparisonTests(unittest.TestCase):
         domains[native][0]['records'] = 4
         report = comparison._catalog_capture(row, profile, manifest, families, domains)
         self.assertEqual(report['status'], 'capture_error')
+        families.pop(native)
+        domains[native][0].update(records=0, status='partial')
+        for details, expected in (({}, 'empty_native'), ({'source_status': 'unavailable'}, 'source_unavailable')):
+            domains[native][0]['details'] = details
+            report = comparison._catalog_capture(row, profile, manifest, families, domains)
+            self.assertEqual(report['status'], expected)
+            self.assertEqual(report['sources'][-1]['capture_status'], expected)
 
     def test_inventory_lists_unbound_families_and_empty_gt_maps_and_fuel_is_not_furnace(self):
         directory, reference = self.inventory_fixture()

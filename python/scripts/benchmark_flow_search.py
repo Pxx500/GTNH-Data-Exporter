@@ -10,8 +10,20 @@ from pathlib import Path
 from gtnh_data import Dataset
 
 
-CASES = [('casing', 'r5090', 'r37874'), ('hull', 'r5090', 'r37926'),
-         ('double_plate', 'r4010', 'r24189'), ('volcanus', 'r5090', 'r41034')]
+META_ITEM = 'gregtech:gt.metaitem.01'
+IRON_DUST = (META_ITEM, 2032)
+CASES = [('casing', IRON_DUST, ('gregtech:gt.blockcasings', 1)),
+         ('hull', IRON_DUST, ('gregtech:gt.blockmachines', 11)),
+         ('double_plate', (META_ITEM, 5032), (META_ITEM, 18032)),
+         ('volcanus', IRON_DUST, ('gregtech:gt.blockmachines', 963))]
+
+
+def resolve(connection, key):
+    rows = connection.execute("""SELECT id FROM resources
+        WHERE registry_name=? AND metadata IS ? AND nbt='null'""", key).fetchall()
+    if len(rows) != 1:
+        raise ValueError(f'Expected one untagged resource for {key}, found {len(rows)}')
+    return rows[0][0]
 
 
 def memory():
@@ -40,7 +52,7 @@ def main():
     args = parser.parse_args()
     report = {'database': str(args.database.resolve()), 'selection': args.selection,
               'cold_definition': 'fresh Dataset handle, OS filesystem cache not flushed', 'cases': []}
-    for name, start, target in CASES:
+    for name, source_key, target_key in CASES:
         if args.case and args.case != name:
             continue
         for tier_name in args.tiers:
@@ -48,13 +60,17 @@ def main():
             before_open = time.perf_counter()
             dataset = Dataset(args.database)
             open_seconds = time.perf_counter() - before_open
+            with dataset._connect() as connection:
+                start = resolve(connection, source_key)
+                target = resolve(connection, target_key)
             for run in ('cold', 'warm'):
                 before = time.perf_counter()
                 result = dataset.trace_processes(start_id=start, target_id=target, max_tier={'LV': 1, 'MV': 2}.get(tier),
                                                  path_selection=args.selection)
                 elapsed = time.perf_counter() - before
                 labels = {row['id']: row['display_name'] for row in result['resources']}
-                row = {'case': name, 'run': run, 'tier': tier, 'seconds': elapsed,
+                row = {'case': name, 'start_id': start, 'target_id': target,
+                       'run': run, 'tier': tier, 'seconds': elapsed,
                        'dataset_open_seconds': open_seconds, 'process_memory': memory(),
                        'snapshot_id': result['snapshot_id'], 'search': result['search'],
                        'limit_reasons': result['limit_reasons'], 'branch_coverage': result['branch_coverage'],

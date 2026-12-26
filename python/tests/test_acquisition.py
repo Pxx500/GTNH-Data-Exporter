@@ -175,6 +175,85 @@ class AcquisitionTests(unittest.TestCase):
         for rid in ('raw', 'legacy_dust', 'ingot', 'plate'):
             self.assertEqual(facts[rid]['provenance']['initial_processing']['status'], 'no_bounded_evidence')
 
+    def test_scoped_acquisition_and_cache_follow_profile_changes(self):
+        recipe = native_process('crush', 'raw', 'crushed')
+        dataset = self.dataset(resources=[native_resource('raw', 'rawOre'), native_resource('crushed', 'crushed')],
+            processes=[recipe], sources=[native_mining()])
+        saved = dataset.save_boundary_profile('ore', name='Ore', base_resource_ids=[])
+
+        def find(q=''):
+            page = dataset.find_resources(q=q, profile_id='ore')
+            return next(item['acquisition_analysis'] for item in page['items'] if item['id'] == 'crushed')
+
+        self.assertEqual(find()['acquisition']['process_ids'], ['crush'])
+        revision = saved['item']['revision']
+        saved = dataset.save_boundary_profile('ore', name='Ore', base_resource_ids=[],
+            scope={'excluded_family_ids': [recipe['family']]}, expected_revision=revision)
+        for fact in (find(), find('crushed'), dataset.inspect_acquisition('crushed', profile_id='ore')['item']):
+            self.assertEqual(fact['acquisition']['process_ids'], [])
+            self.assertEqual(fact['provenance']['initial_processing']['status'], 'no_bounded_evidence')
+            self.assertFalse(fact['provenance']['basic_suggestion']['suggested'])
+        dataset.save_boundary_profile('ore', name='Ore', base_resource_ids=[], expected_revision=saved['item']['revision'])
+        self.assertEqual(find()['acquisition']['process_ids'], ['crush'])
+        self.assertTrue(find()['provenance']['basic_suggestion']['suggested'])
+
+    def test_resource_scope_excludes_coproducts_and_inputs_from_acquisition(self):
+        recipe = native_process('crush', 'raw', 'crushed')
+        recipe['outputs'].append({'resource_id': 'byproduct', 'amount': 1, 'chance': {'numerator': 1, 'denominator': 1}})
+        dataset = self.dataset(resources=[native_resource('raw', 'rawOre'), native_resource('crushed', 'crushed'),
+            resource('byproduct', registry_name='other:byproduct')], processes=[recipe], sources=[native_mining()],
+            groups=[{'id': 'excluded', 'kind': 'ore_dict', 'name': 'excluded', 'members': ['raw'], 'provenance': {}}])
+        scopes = [{'excluded_resource_ids': ['raw']}, {'excluded_group_ids': ['excluded']},
+                  {'excluded_namespaces': ['other']}]
+        for scope in scopes:
+            with self.subTest(scope=scope):
+                result = dataset.inspect_acquisition('crushed', scope=scope)
+                fact = result['item']
+                self.assertEqual(fact['acquisition']['process_ids'], [])
+                self.assertEqual(fact['provenance']['initial_processing']['status'], 'no_bounded_evidence')
+                self.assertFalse(fact['provenance']['basic_suggestion']['suggested'])
+                page = dataset.find_resources(q='crushed', scope=scope)
+                self.assertEqual(page['items'][0]['acquisition_analysis']['acquisition']['process_ids'], [])
+
+    def test_scope_accepts_one_thousand_exclusions_without_sql_expression_overflow(self):
+        dataset = self.dataset(resources=[resource('keep'), resource('remove')],
+            groups=[{'id': 'group', 'kind': 'ore_dict', 'name': 'group', 'members': ['remove'], 'provenance': {}}])
+        scope = {'excluded_namespaces': [f'namespace{i}' for i in range(1000)],
+                 'excluded_resource_ids': ['remove'], 'excluded_group_ids': ['group']}
+        for query in ('', 'keep'):
+            self.assertEqual([item['id'] for item in dataset.find_resources(q=query, scope=scope)['items']], ['keep'])
+
+    def test_initial_processing_requires_a_consumed_matching_input(self):
+        for case in ('zero', 'tagged'):
+            with self.subTest(case=case):
+                recipe = native_process('crush', 'raw', 'crushed')
+                anchor = native_resource('anchor', 'rawOre')
+                anchor['nbt'] = {'type': 'int', 'value': 1}
+                if case == 'zero':
+                    recipe['inputs'][0]['consumption_chance'] = {'numerator': 0, 'denominator': 1}
+                else:
+                    ingredient = choice('anchor', 'unified', group='ores')
+                    ingredient['match']['nbt_sensitive'] = True
+                    recipe['inputs'] = [slot(ingredient)]
+                dataset = self.dataset(resources=[native_resource('raw', 'rawOre'), anchor,
+                    native_resource('crushed', 'crushed')], processes=[recipe], sources=[native_mining()],
+                    groups=[{'id': 'ores', 'kind': 'unified', 'name': 'raw', 'members': ['raw', 'anchor'], 'provenance': {}}])
+                fact = dataset.inspect_acquisition('crushed')['item']
+                self.assertEqual(fact['provenance']['initial_processing']['status'], 'no_bounded_evidence')
+
+    def test_scoped_group_input_uses_only_remaining_members_for_processing(self):
+        recipe = native_process('crush', 'raw', 'crushed')
+        recipe['inputs'] = [slot(choice('raw', 'unified', group='ores'))]
+        alternate_source = native_mining('alternate')
+        alternate_source['id'] = 'alternate_mining'
+        dataset = self.dataset(resources=[native_resource('raw', 'rawOre'), native_resource('alternate', 'rawOre'),
+            native_resource('crushed', 'crushed')], processes=[recipe], sources=[native_mining(), alternate_source],
+            groups=[{'id': 'ores', 'kind': 'unified', 'name': 'raw', 'members': ['raw', 'alternate'], 'provenance': {}}])
+        fact = dataset.inspect_acquisition('crushed', scope={'excluded_resource_ids': ['raw']})['item']
+        self.assertEqual(fact['acquisition']['process_ids'], ['crush'])
+        evidence = fact['provenance']['initial_processing']['evidence']
+        self.assertEqual([item['source_resource_id'] for item in evidence], ['alternate'])
+
     def test_native_underground_fluid_definition_is_source_evidence_without_fixed_inventory_quantity(self):
         gas = resource('gas')
         gas.update(kind='fluid', metadata=None)
