@@ -1,8 +1,9 @@
 import unittest
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
-from gtnh_data import Dataset
+from gtnh_data import Dataset, DatasetError
 from gtnh_data.acquisition import acquisition_rank, analyze_grounding, summarize_acquisition, unification_preferences
 from .artifacts import choice, process, resource, slot, snapshot
 
@@ -174,6 +175,38 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual(evidence['source_semantics'], 'mined_item_baseline')
         for rid in ('raw', 'legacy_dust', 'ingot', 'plate'):
             self.assertEqual(facts[rid]['provenance']['initial_processing']['status'], 'no_bounded_evidence')
+
+    def test_resource_search_without_acquisition_preserves_rank_scope_and_records(self):
+        resources = [native_resource(id, 'dust', metadata=metadata, registry_name='test:dust', nbt=nbt)
+                     for id, metadata, nbt in [('alias', 1, None), ('preferred', 2, None),
+                                               ('tagged', 2, {'type': 'compound', 'value': {}}), ('excluded', 3, None)]]
+        for record in resources:
+            record['display_name'] = 'Copper Dust'
+        dataset = self.dataset(resources=resources, groups=[{
+            'id': 'unified:preferred', 'kind': 'unified', 'name': 'preferred', 'members': ['alias', 'preferred'],
+            'provenance': {'owner': 'GTOreDictUnificator.getNonUnifiedStacks'}}])
+        scope = {'excluded_resource_ids': ['excluded']}
+        dataset.save_boundary_profile('dust', name='Dust', base_resource_ids=[], scope=scope)
+        searches = [({'q': 'copper dust', 'kind': 'item', 'scope': scope}, ['preferred', 'tagged', 'alias']),
+                    ({'q': '', 'profile_id': 'dust', 'offset': 1, 'limit': 1}, ['preferred'])]
+        with patch('gtnh_data.acquisition.summarize_acquisition', side_effect=AssertionError('unexpected inference')):
+            pages = [dataset.find_resources(**query, include_acquisition=False) for query, _ in searches]
+        for (query, expected), page in zip(searches, pages):
+            with self.subTest(query=query):
+                self.assertEqual(page['total'], 3)
+                self.assertEqual([item['id'] for item in page['items']], expected)
+                self.assertEqual(page['items'], [dataset.get_resource(id)['item'] for id in expected])
+                enriched = dataset.find_resources(**query)
+                for item in enriched['items']:
+                    self.assertIn('acquisition', item.pop('acquisition_analysis'))
+                self.assertEqual(page, enriched)
+                self.assertEqual(dataset.find_resources(**query, include_acquisition=False), page)
+
+    def test_resource_search_requires_boolean_include_acquisition(self):
+        dataset = self.dataset(resources=[resource('dust')])
+        for value in (None, 0, 'false'):
+            with self.subTest(value=value), self.assertRaisesRegex(DatasetError, 'include_acquisition'):
+                dataset.find_resources(include_acquisition=value)
 
     def test_scoped_acquisition_and_cache_follow_profile_changes(self):
         recipe = native_process('crush', 'raw', 'crushed')

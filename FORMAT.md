@@ -731,6 +731,18 @@ Initial operations are `status`, `find_resources`, `get_resource`,
 `find_processes`, `get_process`, `get_group`, `find_sources`,
 `get_source`, `find_environments` and `trace_processes`.
 
+For MCP and Dataset, `find_resources(include_acquisition=false)` skips acquisition
+hints while retaining the same ranking, scope, totals and pagination.
+`get_processes(ids)` accepts 1 to 50 distinct IDs and returns ordered `items`
+with each declaration, recipe tier and any projection issue. `resources` contains
+deduplicated literal identities and any requested path resources. An unknown
+ID fails the entire request. Optional `path_resource_ids` must contain one more
+entry than `ids`. Each `transition` tests adjacent resources against that
+recipe. Zero-based `matching_inputs` indices include presence matches,
+and `output_indices` includes zero-chance declarations. `potential_flow`
+requires possible consumption and a possible output. Unknown probabilities are
+possible. This local predicate check does not evaluate all recipe conditions.
+
 Progressive material queries use `start_trace_search`, `get_trace_search`,
 `pause_trace_search`, `continue_trace_search` and `close_trace_search`.
 Their job envelope is `{job_id, snapshot_id, revision, status, phase,
@@ -964,8 +976,13 @@ remain separately charged under `requirement_classes`. Retention and settled
 material exploration are separate facts. Search limits and incompleteness
 still apply to results that retain a reference.
 
-Trace `view` accepts `full`, `compact` and opt-in `concise`. Dataset, HTTP and
-CLI default to full. MCP defaults to compact. Concise retains the exact compact
+Trace `view` accepts `overview`, `full`, `compact` and `concise`. Dataset, HTTP
+and CLI default to full. MCP defaults to overview for both trace entry points.
+Overview retains ordered paths, endpoint and path resource summaries, process
+summaries, route status, filters, search bounds and coverage counts. It skips
+graph assembly, including cofeeds, alternatives, leaves, cycles and sources.
+Unknown unresolved counts are null. Use `get_processes` to inspect individual
+steps or request compact for graph evidence. Concise retains the exact compact
 graph and complete selected native recipes, including all input choices,
 presence, quantities, outputs, chances, conditions and provenance. It omits
 only `material_facts` and `provenance` keys from resource records. Resource

@@ -43,7 +43,9 @@ class MCPGuideTests(unittest.TestCase):
                             await session.read_resource('gtnh-data://guide/not-a-file')
                         self.assertEqual(error.exception.code, -32602)
                         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
-                        self.assertEqual(len(tools), 31)
+                        self.assertEqual(len(tools), 32)
+                        self.assertEqual(tools['trace_processes'].input_schema['properties']['view']['default'], 'overview')
+                        self.assertTrue(tools['get_processes'].annotations.read_only_hint)
                         examples = re.findall(r'```json\n(.*?)\n```', guide.contents[0].text, flags=re.DOTALL)
                         self.assertGreaterEqual(len(examples), 6)
                         for example in examples:

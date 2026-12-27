@@ -10,8 +10,8 @@ Read this guide once through the MCP resource
 `structuredContent`. The text content is a short receipt, not another result.
 
 All MCP tools accept `detail="default"`, `"extended"` or `"diagnostic"`.
-Omit `detail` for normal queries. The default retains identities, recipe inputs,
-outputs and conditions, along with useful bounds and uncertainty. Use extended
+Omit `detail` for normal queries. Recipe inspection retains identities, inputs,
+outputs and conditions. The trace view controls which records are included. Use extended
 when you need additional material and acquisition evidence. Use diagnostic to
 investigate captured source and provenance details where available. It does not
 invent missing evidence.
@@ -77,7 +77,8 @@ survive its restart.
 | Which recipes make or use this resource? | `find_processes`, then `get_process` for selected IDs | Captured declarations, AND input slots, OR choices, outputs and conditions. Diagnostic detail adds captured provenance. Input lookup reports unresolved matching |
 | What does a group accept? | `get_group` | Captured group membership. Exact matching still depends on the choice's mode, wildcard metadata and NBT sensitivity |
 | How can the item enter the system? | `inspect_acquisition`, `find_sources`, `get_source`, `find_environments` | Bounded structural evidence and configured sources, including generator links and dimension context. Missing evidence is not absolute unobtainability |
-| Can A contribute to B through known recipes? | `trace_processes` | Bounded consume dependency paths with complete selected recipes. A path does not supply all its side inputs or prove quantities |
+| Can A contribute to B through known recipes? | `trace_processes` | Ordered dependency paths with recipe summaries, warnings and limits. A path does not supply all its side inputs or prove quantities |
+| Which input accepts this item and which output continues the path? | `get_processes` | Ordered declarations with optional zero-based slot, choice and output indices for each transition |
 | Can I inspect results while material search is running? | `start_trace_search`, `get_trace_search`, `pause_trace_search`, `continue_trace_search`, `close_trace_search` | A process-local continuation of the same frontier, with validated candidate snapshots and explicit lifecycle |
 | Is material-flow search prepared for this snapshot? | `flow_index_status`, optionally `rebuild_flow_index` | Read derived-index readiness or explicitly rebuild its sidecar offline. Preparation changes search data, not captured recipe facts |
 | What returns a chosen main-path byproduct? | `plan_recycling` | Bounded C-to-D alternatives, exact net recovery and external inputs, tied to a chosen main path |
@@ -92,6 +93,27 @@ survive its restart.
 There is no exposed generic SQL tool or separate `plan_network` MCP tool.
 Use `plan_to_bases` or `audit_energy` for balanced network analysis. Do not
 build another client-side solver by stitching trace spines together.
+
+## Inspect a chain before changing a recipe
+
+1. Use `find_resources(q="iron dust", include_acquisition=false)` to resolve IDs
+   without computing acquisition hints. Omit the flag for source investigations.
+2. Call `trace_processes` with the exact endpoints. Check `route`, `paths`,
+   `truncated` and `limit_reasons`. Choose one path from this snapshot.
+3. Pass its two arrays to `get_processes(ids=path.process_ids, path_resource_ids=path.resource_ids)`.
+   For each `items[i].transition.matching_inputs` entry, inspect
+   `items[i].item.inputs[slot_index].choices[choice_index].match` for group,
+   wildcard and NBT semantics. Read the corresponding output indices and chances.
+   A match may be a presence requirement. `potential_flow` requires a possible
+   consumption and a possible output. Unknown chances remain possible. Check
+   unresolved predicates, other inputs, conditions and projection issues before
+   drawing conclusions about actual execution. Use `detail="diagnostic"` on
+   this call for captured provenance.
+
+Use 1 to 50 distinct process IDs per call. Split a longer path or a repeated
+process into consecutive batches and repeat the boundary resource between them.
+An empty path has no recipe to inspect. Omit `path_resource_ids` to inspect
+unrelated recipes together. Every ID must exist in the selected snapshot.
 
 ## Inspect a material search while it runs
 
@@ -111,7 +133,7 @@ Start with exact IDs resolved in this snapshot:
 Retain the returned `job_id` and call `get_trace_search`. The envelope has a
 monotonic `revision`, lifecycle `status`, `phase`, active `elapsed_seconds`,
 `progress` counters and a `result_revision`. A newly rendered `result` is the
-trace result with selected recipes and declared cofeeds at the requested detail level.
+trace result in the requested view. Select `compact` for recipes and cofeeds.
 Pass the last accepted `revision` as `after_revision` to omit an unchanged
 result. Keep the previous board when `result` is absent. Avoid tight polling.
 Progress is measured work, not a completion percentage.
@@ -154,7 +176,8 @@ Use `path_selection="material"` to prioritize continuity suggested by native
 material facts. This mode helps investigate the material contribution to a
 target, such as iron through steel into a casing. It does not prove that all
 other ingredients are supplied, conserve chemical accounting by itself, or
-optimize yield or energy. Inspect `path_details`, target input branches and
+optimize yield or energy. Select `view="compact"` for the detailed search
+evidence in this section. Inspect `path_details`, target input branches and
 the full recipes. Material mode selects one representative spine per target
 ingredient branch. It does not enumerate every upstream variant. Byproduct
 transitions remain valid alternatives. The GUI defaults to this policy. Agent,
@@ -382,7 +405,14 @@ graph. It does not set the internal process-search cap. Read `search.limit`,
 `search_process_limit` is different from `path_process_limit`. Raising the
 included-recipe limit does not raise the server search limits.
 
-MCP traces default to `view="compact"`, which omits expanded matching
+MCP traces default to `view="overview"` for synchronous and progressive calls.
+It keeps path order, resource names, process summaries, limit reasons and
+capture counts. Null unresolved counts mean unmeasured. Material path summaries
+flag secondary output positions and crafting tool category membership. These
+hints do not establish yield or tool handling. Even diagnostic detail cannot
+recover fields excluded by the view.
+
+Select `view="compact"` to inspect the graph. It omits expanded matching
 variants while retaining selected recipes and their inputs and outputs. Read
 `presentation.omitted_counts` and `grouped_match_refs` before interpreting
 boundaries. A matching group is not a set of extra required inputs.
@@ -404,7 +434,7 @@ snapshot. Profile IDs are user configuration, not captured recipe IDs.
 ### Resolve names, then inspect
 
 ```json
-{"name":"find_resources","arguments":{"q":"iron dust","kind":"item","limit":8}}
+{"name":"find_resources","arguments":{"q":"iron dust","kind":"item","limit":8,"include_acquisition":false}}
 ```
 
 ```json
@@ -439,8 +469,9 @@ unproved.
 ```
 
 This asks how GT Iron Dust can contribute to the Volcanus Controller. It does
-not mean Iron Dust alone crafts it. Inspect the returned `paths`, `route`,
-`branch_coverage`, `leaves`, `limit_reasons` and all inputs of included recipes.
+not mean Iron Dust alone crafts it. Inspect the returned `paths`, `route` and
+`limit_reasons`. Request `view="compact"` for `branch_coverage`, `leaves`
+and all inputs of included recipes.
 Branch coverage describes target ingredient dependency spines, not alternative
 complete crafting plans. `shortest` means fewest dependency steps, not minimum
 materials or EU. `required_resource_ids` and `excluded_resource_ids` constrain

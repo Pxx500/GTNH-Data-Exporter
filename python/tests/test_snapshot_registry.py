@@ -143,7 +143,8 @@ SnapshotRegistry(sys.argv[1]).register_snapshot(database_path=sys.argv[2], name=
                     async with ClientSession(read, write, read_timeout_seconds=15) as session:
                         await session.initialize()
                         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
-                        self.assertEqual(len(tools), 33)
+                        self.assertEqual(len(tools), 34)
+                        self.assertTrue(tools['get_processes'].annotations.read_only_hint)
                         for name, tool in tools.items():
                             if name not in ('list_snapshots', 'register_snapshot'):
                                 self.assertIn('snapshot_id', tool.input_schema['required'])
@@ -163,6 +164,12 @@ SnapshotRegistry(sys.argv[1]).register_snapshot(database_path=sys.argv[2], name=
                             self.assertFalse(answer.is_error, answer.content)
                             self.assertEqual(answer.structured_content['item']['display_name'], version)
                             self.assertEqual(answer.structured_content['snapshot_id'], version)
+                            batch = await session.call_tool('get_processes', {'snapshot_id': version,
+                                'ids': ['p'], 'path_resource_ids': ['a', 'b']})
+                            self.assertFalse(batch.is_error, batch.content)
+                            self.assertEqual(batch.structured_content['snapshot_id'], version)
+                            self.assertEqual(batch.structured_content['resources'][0]['display_name'], version)
+                            self.assertTrue(batch.structured_content['items'][0]['transition']['potential_flow'])
                         saved = await session.call_tool('save_boundary_profile',
                             {'snapshot_id': 'stable', 'profile_id': 'test', 'name': 'Test', 'base_resource_ids': ['a']})
                         self.assertFalse(saved.is_error, saved.content)

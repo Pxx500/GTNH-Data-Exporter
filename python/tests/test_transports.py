@@ -185,8 +185,8 @@ class TransportTests(unittest.TestCase):
                         self.assertFalse(polled.is_error, polled.content)
                         job = polled.structured_content
                     self.assertEqual(job['status'], 'finished', job)
-                    expected = self.dataset.trace_processes(start_id='a', target_id='b', path_selection='material', view='compact')
-                    for field in ('paths', 'resources', 'processes', 'edges', 'leaves', 'path_details', 'presentation'):
+                    expected = self.dataset.trace_processes(start_id='a', target_id='b', path_selection='material', view='overview')
+                    for field in ('paths', 'resources', 'processes', 'path_details', 'presentation'):
                         self.assertEqual(job['result'][field], expected[field], field)
                     unchanged = await call_diagnostic(session, 'get_trace_search', {'job_id': job['job_id'], 'after_revision': job['revision']})
                     self.assertNotIn('result', unchanged.structured_content)
@@ -507,7 +507,7 @@ class TransportTests(unittest.TestCase):
                         answer = await call_diagnostic(session, 'trace_processes', arguments)
                         self.assertFalse(answer.is_error, answer.content)
                         self.assertEqual(answer.structured_content['search']['terminal_artifacts']['policy'], policy)
-                        self.assertEqual(network_semantics(answer.structured_content), network_semantics(self.dataset.trace_processes(**arguments, view='compact')))
+                        self.assertEqual(network_semantics(answer.structured_content), network_semantics(self.dataset.trace_processes(**arguments, view='overview')))
                     invalid = await call_diagnostic(session, 'trace_processes', {'start_id': 'a', 'target_id': 'b', 'terminal_artifact_policy': 'unknown'})
                     self.assertTrue(invalid.is_error, invalid.content)
         asyncio.run(exercise())
@@ -556,7 +556,7 @@ class TransportTests(unittest.TestCase):
                     answer = await call_diagnostic(session, 'trace_processes', arguments)
                     self.assertFalse(answer.is_error, answer.content)
                     self.assertEqual(network_semantics(answer.structured_content),
-                                     network_semantics(dataset.trace_processes(**arguments, view='compact')))
+                                     network_semantics(dataset.trace_processes(**arguments, view='overview')))
                     for groups in (['missing'], [''], 'ore:middle'):
                         invalid = await call_diagnostic(session, 'trace_processes', dict(arguments, excluded_group_ids=groups))
                         self.assertTrue(invalid.is_error, invalid.content)
@@ -596,7 +596,7 @@ class TransportTests(unittest.TestCase):
                     arguments = {'start_id': 'a', 'target_id': 'b', 'path_selection': 'material'}
                     answer = await call_diagnostic(session, 'trace_processes', arguments)
                     self.assertFalse(answer.is_error, answer.content)
-                    self.assertEqual(network_semantics(answer.structured_content), network_semantics(self.dataset.trace_processes(**arguments, view='compact')))
+                    self.assertEqual(network_semantics(answer.structured_content), network_semantics(self.dataset.trace_processes(**arguments, view='overview')))
         asyncio.run(exercise())
 
     def test_http_concise_trace_is_advertised_and_preserves_compact_graph_evidence(self):
@@ -605,7 +605,7 @@ class TransportTests(unittest.TestCase):
         with TestClient(create_app(self.dataset)) as client:
             parameters = client.get('/openapi.json').json()['paths']['/api/trace']['get']['parameters']
             view = next(row['schema'] for row in parameters if row['name'] == 'view')
-            self.assertEqual(view['enum'], ['full', 'compact', 'concise'])
+            self.assertEqual(view['enum'], ['full', 'compact', 'concise', 'overview'])
             self.assertEqual(view['default'], 'full')
             response = client.get('/api/trace', params={**arguments, 'view': 'concise'})
             self.assertEqual(response.status_code, 200)
@@ -634,7 +634,7 @@ class TransportTests(unittest.TestCase):
             main([*arguments, '--view', 'unknown'])
         self.assertEqual(invalid.exception.code, 2)
 
-    def test_official_mcp_trace_defaults_to_compact_but_full_view_remains_available(self):
+    def test_official_mcp_overview_batch_and_expanded_graph_views(self):
         arguments = {'start_id': 'a', 'target_id': 'b'}
         full = self.dataset.trace_processes(**arguments)
         async def exercise():
@@ -645,8 +645,26 @@ class TransportTests(unittest.TestCase):
                     await session.initialize()
                     tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                     self.assertEqual(tools['trace_processes'].input_schema['properties']['view'],
-                                     {'enum': ['compact', 'full', 'concise'], 'default': 'compact'})
-                    compact = await call_diagnostic(session, 'trace_processes', arguments)
+                                     {'enum': ['overview', 'compact', 'full', 'concise'], 'default': 'overview'})
+                    overview = (await session.call_tool('trace_processes', arguments)).structured_content
+                    self.assertEqual(overview['presentation']['view'], 'overview')
+                    for key in ('paths', 'route', 'limit_reasons', 'truncated'):
+                        self.assertEqual(overview[key], full[key])
+                    self.assertNotIn('edges', overview)
+                    self.assertNotIn('inputs', overview['processes'][0])
+                    ids = overview['paths'][0]['process_ids']
+                    batch = await call_diagnostic(session, 'get_processes', {
+                        'ids': ids, 'path_resource_ids': overview['paths'][0]['resource_ids']})
+                    self.assertFalse(batch.is_error, batch.content)
+                    self.assertTrue(all(i['transition']['potential_flow'] for i in batch.structured_content['items']))
+                    self.assertEqual([row['item'] for row in batch.structured_content['items']],
+                                     [self.dataset.get_process(pid)['item'] for pid in ids])
+                    light = await session.call_tool('find_resources', {'q': 'a', 'include_acquisition': False})
+                    self.assertFalse(light.is_error, light.content)
+                    self.assertTrue(light.structured_content['items'])
+                    for row in light.structured_content['items']:
+                        self.assertNotIn('acquisition_analysis', row)
+                    compact = await call_diagnostic(session, 'trace_processes', dict(arguments, view='compact'))
                     self.assertFalse(compact.is_error, compact.content)
                     self.assertEqual(compact.structured_content['presentation']['view'], 'compact')
                     for key in ('processes', 'paths', 'route', 'branch_coverage', 'cycles', 'limit_reasons'):
@@ -813,21 +831,21 @@ class TransportTests(unittest.TestCase):
                     self.assertEqual(result.structured_content, self.dataset.find_resources(q="iron pltae", limit=8))
                     self.assertEqual([item["id"] for item in result.structured_content["items"]], ["a"])
                     result = await call_diagnostic(session, "trace_processes", {"start_id": "a", "target_id": "b"})
-                    self.assertEqual(result.structured_content, self.dataset.trace_processes(start_id="a", target_id="b", view='compact'))
+                    self.assertEqual(result.structured_content, self.dataset.trace_processes(start_id="a", target_id="b", view='overview'))
                     for selection in ('diverse', 'shortest'):
                         selection_arguments = {'start_id': 'a', 'target_id': 'b', 'path_selection': selection}
                         result = await call_diagnostic(session, 'trace_processes', selection_arguments)
                         self.assertFalse(result.is_error)
-                        self.assertEqual(result.structured_content, self.dataset.trace_processes(**selection_arguments, view='compact'))
+                        self.assertEqual(result.structured_content, self.dataset.trace_processes(**selection_arguments, view='overview'))
                     arguments = {'start_id': 'a', 'target_id': 'b', 'required_resource_ids': ['a', 'middle'],
                                  'excluded_resource_ids': ['excluded'], 'max_paths': 2, 'max_extra_steps': 0}
                     result = await call_diagnostic(session, 'trace_processes', arguments)
                     self.assertFalse(result.is_error)
-                    self.assertEqual(result.structured_content, self.dataset.trace_processes(**arguments, view='compact'))
+                    self.assertEqual(result.structured_content, self.dataset.trace_processes(**arguments, view='overview'))
                     tier_arguments = dict(start_id='a', target_id='b', min_tier=0, max_tier=3, unknown_tier_policy='exclude')
                     result = await call_diagnostic(session, 'trace_processes', tier_arguments)
                     self.assertFalse(result.is_error)
-                    self.assertEqual(result.structured_content, self.dataset.trace_processes(**tier_arguments, view='compact'))
+                    self.assertEqual(result.structured_content, self.dataset.trace_processes(**tier_arguments, view='overview'))
                     recycling = dict(main_path={'resource_ids':['a','b'],'process_ids':['convert']}, byproduct_id='b', return_id='a', main_runs=2, yield_mode='expected')
                     result = await call_diagnostic(session, 'plan_recycling', recycling)
                     self.assertFalse(result.is_error)

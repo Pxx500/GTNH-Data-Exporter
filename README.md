@@ -19,6 +19,20 @@ server expose the same queries. Everything runs locally.
 Snapshots are separate from the source code. No GTNH dataset is bundled in this
 repository. Capture your pack or import a snapshot supplied separately.
 
+## Inspect a recipe chain with MCP
+
+Resolve endpoints with `find_resources` using `include_acquisition=false` for
+identity lookup. Call `trace_processes` to see ordered paths and search limits.
+Pass one path's `process_ids` as `ids` and its `resource_ids` as
+`path_resource_ids` to `get_processes`. This identifies the matching input
+choices and outputs for each step. Request `detail="diagnostic"` on the batch
+for source evidence, or `view="compact"` on the trace for graph context.
+
+Run `python python/scripts/benchmark_mcp_traces.py DATABASE REPORT.json` against
+a prepared GTNH index to compare 30 pairs of compact and overview responses
+over local MCP stdio. The report measures minified structured JSON bytes and
+call times. The benchmark checks ordered paths, route, limits and search work.
+
 ## Install the offline tools
 
 You need Python 3.11+ and Node.js 22.12+ or a supported newer version. Node is

@@ -20,7 +20,8 @@ def _anchor(connection, resource_id):
     return connection.execute("SELECT kind,registry_name,metadata,nbt FROM resources WHERE id=?", (resource_id,)).fetchone()
 
 
-def choice_resources(connection, choice, *, limit=None):
+def choice_resources(connection, choice, *, limit=None, candidate_id=None):
+    """Resolve all matches or probe one concrete input without expanding its group."""
     match = choice["match"]
     if match['mode'] == 'native_unknown' or (match['mode'] in ('ore_dict', 'unified') and not match.get('group_id')):
         return []
@@ -34,6 +35,9 @@ def choice_resources(connection, choice, *, limit=None):
                 values += (anchor[3],)
             else:
                 nbt_clause = " AND candidate.nbt=member.nbt"
+        if candidate_id is not None:
+            nbt_clause += " AND candidate.id=?"
+            values += (candidate_id,)
         if limit is not None:
             values += (limit,)
         return [row[0] for row in connection.execute("""
@@ -56,7 +60,10 @@ def choice_resources(connection, choice, *, limit=None):
         if match.get("nbt_sensitive", True):
             clause += " AND nbt=?"
             values += (anchor[3],)
+        if candidate_id is not None:
+            clause += " AND id=?"
+            values += (candidate_id,)
         if limit is not None:
             values += (limit,)
         return [row[0] for row in connection.execute("SELECT id FROM resources WHERE " + clause + " ORDER BY id" + limit_clause, values)]
-    return [resource_id]
+    return [resource_id] if candidate_id is None or resource_id == candidate_id else []

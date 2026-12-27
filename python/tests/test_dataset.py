@@ -179,7 +179,7 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(trace(), full)
         for native in rows:
             self.assertEqual(dataset.get_resource(native['id'])['item'], native)
-        with self.assertRaisesRegex(DatasetError, 'view must be full, compact or concise'):
+        with self.assertRaisesRegex(DatasetError, 'view must be full, compact, concise or overview'):
             dataset.trace_processes(**arguments, view='brief')
 
     def cutter_trace_fixture(self, name, *, change=None, cohort=None):
@@ -238,6 +238,10 @@ class DatasetTests(unittest.TestCase):
     def test_material_cutter_presentation_prefers_item_entry_and_preserves_native_alignment(self):
         dataset, recipes = self.cutter_trace_fixture('cutter-order')
         result = dataset.trace_processes(start_id='start', target_id='target', path_selection='material')
+        overview = dataset.trace_processes(start_id='start', target_id='target', path_selection='material', view='overview')
+        for key in ('paths', 'route'):
+            self.assertEqual(overview[key], result[key])
+        self.assertEqual(overview['path_ordering'], {'policy': 'cutter_consumed_item_first', 'changed': True})
         self.assertEqual({tuple(p['resource_ids']) for p in result['paths']},
                          {('start', 'fluid-feed', 'target'), ('start', 'middle', 'item-feed', 'target')})
         self.assertEqual(result['paths'][0]['resource_ids'], ['start', 'middle', 'item-feed', 'target'])

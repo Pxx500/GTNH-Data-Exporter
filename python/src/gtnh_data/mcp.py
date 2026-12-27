@@ -32,10 +32,9 @@ GUIDANCE = (
     'on trace after flow_index_status reports ready. rebuild_flow_index writes derived search '
     'data, not recipe facts. Trace/recycling/loop tools do not accept profile scopes. '
     'None and empty start_stock have different meanings. '
-    'Trace defaults to view=compact: complete selected recipes and declared choices with '
-    'explicit counts for omitted matching variants. Use view=full for expanded candidates. '
-    'Opt in to view=concise to omit resource material facts and provenance while retaining '
-    'complete recipes and uncertainty. Use get_resource with detail=diagnostic in the same snapshot for those details. '
+    'Trace defaults to view=overview with ordered path IDs and recipe summaries. '
+    'Inspect a path with get_processes(ids=process_ids) before inferring inputs or editing a recipe. '
+    'Use view=compact for full selected recipes, cofeeds and graph evidence, full for expanded matches. '
     'Expected yield is not guaranteed stock. Data appears once in structuredContent.'
 )
 
@@ -96,18 +95,21 @@ OPERATIONS = {
         "max_depth": {"type": "integer", "minimum": 1, "maximum": 64}, "max_processes": {"type": "integer", "minimum": 1, "maximum": 5000},
         "max_paths": {"type": "integer", "minimum": 1, "maximum": 100}, "max_extra_steps": {"type": "integer", "minimum": 0, "maximum": 64}, **TIERS}, ("main_path", "byproduct_id", "return_id"))),
     "status": ('Read the fixed snapshot ID, manifest, record counts and named capture coverage when identity or coverage is unknown. Counts alone do not prove whole-pack completeness', _schema()),
-    "find_resources": ('Resolve names to distinct typed item/fluid IDs with q, kind and a small limit. Search tolerates prefixes, word order and modest typos. Check metadata/NBT and acquisition_analysis. Optional profile scope does not merge aliases', _schema({"q": STRING, "kind": {"enum": ["item", "fluid", None]}, "profile_id": OPTIONAL_STRING, "scope": SCOPE, **PAGING})),
+    "find_resources": ('Resolve names to distinct typed item/fluid IDs with q, kind and a small limit. Search tolerates prefixes, word order and modest typos. Check metadata/NBT. Set include_acquisition=false for fast ID lookup without source analysis. Optional profile scope does not merge aliases', _schema({"q": STRING, "include_acquisition": {"type": "boolean", "default": True}, "kind": {"enum": ["item", "fluid", None]}, "profile_id": OPTIONAL_STRING, "scope": SCOPE, **PAGING})),
     "get_resource": ('Read one exact canonical resource with typed identity, material facts and provenance. Use the selected ID, not a display name', _schema({"id": STRING}, ("id",))),
     "find_processes": ('Find recipes using input_id or producing output_id, optionally exact family and small pages. Both IDs require both filters. Default matched input mode evaluates captured predicates and reports matching_complete/unresolved_matches. Declared mode requires input_id and finds only literal captured resource references in input choices or conditions.native_inputs choices, without group, wildcard or NBT expansion. It reports input_lookup instead of matching counters. Raw recipes remain unchanged. No profile scope argument', _schema({"input_id": OPTIONAL_STRING, "output_id": OPTIONAL_STRING, "family": OPTIONAL_STRING,
         "input_mode": {"enum": ["matched", "declared"], "default": "matched"}, **PAGING})),
     "get_process": ('Read one complete captured recipe: AND input slots, OR choices, presence, all outputs/chances, conditions and provenance. Use before selecting accounting inputs or a benchmark', _schema({"id": STRING}, ("id",))),
+    "get_processes": ('Inspect 1 to 50 unique process IDs in order with tiers and literal resource identities. Pass a trace path as ids=process_ids, path_resource_ids=resource_ids for exact matching slot, choice and output indices. Use detail=diagnostic for provenance', _schema({
+        "ids": {**IDS, "minItems": 1, "maxItems": 50, "uniqueItems": True},
+        "path_resource_ids": {**IDS, "minItems": 2, "maxItems": 51}}, ("ids",))),
     "get_group": ('Read one captured group and full members for predicate inspection. Groups can be large. Do not infer identity equivalence from membership alone', _schema({"id": STRING}, ("id",))),
     "find_sources": ('Find configured acquisition sources by resource/environment with small pages. These are definitions, not surveyed deposits. Rule candidates are not fixed independent yields', _schema({"resource_id": OPTIONAL_STRING, "environment_id": OPTIONAL_STRING, **PAGING})),
     "get_source": ('Read a source and follow parameters.generated_source_id directly to its generator. Keep conditions, environment links, resource semantics and provenance', _schema({"id": STRING}, ("id",))),
     "find_environments": ('Find registered generation environments with q and a small limit. Null dimension/provider mappings remain unresolved. Registration is not proof of a loaded or reachable world', _schema({"q": STRING, **PAGING})),
-    "trace_processes": ('Find bounded consume dependency paths from A to B, not complete inventory or yield plans. Diverse spreads ingredient branches, shortest means steps not EU, material prioritizes native material continuity using a prepared flow index. Keep all side inputs. Compact view retains complete selected recipes and declared choices, with omitted candidate counts in presentation. Concise keeps that graph and complete recipes but omits resource material facts and provenance, available through get_resource in the same snapshot. Full view expands matching variants. Group exclusions use literal captured members on paths, preserve cofeeds and do not expand wildcard or NBT matching. Inspect path_details, route, paths, branches, leaves, presentation and limits. Uses its own material/tier filters, not profile scope', _schema({"start_id": STRING, "target_id": STRING, "max_depth": {"type": "integer", "minimum": 1, "maximum": TRACE_LIMITS['max_depth'], "default": TRACE_DEFAULTS['max_depth']}, "max_processes": {"type": "integer", "minimum": 1, "maximum": TRACE_LIMITS['max_processes'], "default": TRACE_DEFAULTS['max_processes'], "description": "Limit unique recipes included in the returned combined graph. This is separate from search.limit and search.work_limit. Raising it does not raise those search bounds"},
+    "trace_processes": ('Find dependency paths, not balanced plans. Diverse spreads branches, shortest minimizes steps, material uses prepared material hints. Overview returns path IDs, recipe summaries, warnings and limits. Inspect selected IDs with get_processes. Compact includes recipes, cofeeds and graph evidence, concise omits supporting resource metadata, full expands alternatives. Group exclusions apply literal members to paths only. No profile scope', _schema({"start_id": STRING, "target_id": STRING, "max_depth": {"type": "integer", "minimum": 1, "maximum": TRACE_LIMITS['max_depth'], "default": TRACE_DEFAULTS['max_depth']}, "max_processes": {"type": "integer", "minimum": 1, "maximum": TRACE_LIMITS['max_processes'], "default": TRACE_DEFAULTS['max_processes'], "description": "Limit unique recipes included in the returned combined graph. This is separate from search.limit and search.work_limit. Raising it does not raise those search bounds"},
                             "max_paths": {"type": "integer", "minimum": 1, "maximum": TRACE_LIMITS['max_paths'], "default": TRACE_DEFAULTS['max_paths']}, "max_extra_steps": {"type": "integer", "minimum": 0, "maximum": TRACE_LIMITS['max_extra_steps'], "default": TRACE_DEFAULTS['max_extra_steps']},
-                            "path_selection": {"enum": ["diverse", "shortest", "material"], "default": "diverse"}, "view": {"enum": ["compact", "full", "concise"], "default": "compact"},
+                            "path_selection": {"enum": ["diverse", "shortest", "material"], "default": "diverse"}, "view": {"enum": ["overview", "compact", "full", "concise"], "default": "overview"},
                             "terminal_artifact_policy": {"enum": ["allow", "direct_targets_only"], "default": "allow", "description": "direct_targets_only retains direct tool and part targets and required cofeeds, but blocks recognized tools and parts on paths to ordinary outputs. Recognition covers Tinkers tools, ammo and parts (including TGregworks) and GT MetaGeneratedTool items (including turbine rotors), using captured runtime ancestry. Inspect search.terminal_artifacts for recognition limits"},
                             "required_resource_ids": {"type": "array", "items": STRING}, "excluded_resource_ids": {"type": "array", "items": STRING}, "excluded_group_ids": IDS, **TIERS}, ("start_id", "target_id"))),
 }
@@ -174,7 +176,7 @@ def create_server(dataset: Dataset | SnapshotRegistry) -> Server:
             return types.CallToolResult(is_error=True, content=[types.TextContent(type="text", text="Unknown dataset operation")])
         arguments = dict(params.arguments or {})
         if params.name in ('trace_processes', 'start_trace_search'):
-            arguments.setdefault('view', 'compact')
+            arguments.setdefault('view', 'overview')
         try:
             detail = arguments.pop('detail', 'default')
             if detail not in DETAILS:

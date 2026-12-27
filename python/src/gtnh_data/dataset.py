@@ -524,12 +524,70 @@ class Dataset:
     def get_resource(self, id):
         return self._get("resources", id)
 
-    def get_process(self, id):
+    @staticmethod
+    def _process_inspection(record):
         from .balance import native_projection_issue
-        result = self._get("processes", id)
-        issue = native_projection_issue(result['item'])
+        result = {'item': record}
+        issue = native_projection_issue(record)
         if issue:
             result['projection_issue'] = issue
+        return result
+
+    def get_process(self, id):
+        with self._connect() as connection:
+            record = self._record(connection, 'processes', id)
+        return {'snapshot_id': self.snapshot_id, **self._process_inspection(record)}
+
+    @staticmethod
+    def _ordered_records(connection, collection, ids):
+        rows = connection.execute("""
+            SELECT requested.value, records.payload FROM json_each(?) AS requested
+            LEFT JOIN records ON records.collection=? AND records.id=requested.value
+            ORDER BY requested.key
+        """, (_json(ids), collection))
+        for id, payload in rows:
+            if payload is None:
+                raise DatasetError(f"Unknown {collection} ID: {id}")
+            yield json.loads(payload)
+
+    def _transition(self, connection, record, source, target):
+        """Cite the exact declarations at one proposed transition, including ambiguous matches."""
+        inputs = [{'slot_index': si, 'choice_index': ci, 'consumes': consumes(slot, choice)}
+                  for si, slot in enumerate(record['inputs']) for ci, choice in enumerate(slot['choices'])
+                  if choice_resources(connection, choice, candidate_id=source)]
+        outputs = [i for i, output in enumerate(record['outputs']) if output['resource_id'] == target]
+        return {'input_id': source, 'output_id': target, 'matching_inputs': inputs, 'output_indices': outputs,
+                'potential_flow': (any(row['consumes'] for row in inputs)
+                                   and any(self._positive_output(record['outputs'][i]) for i in outputs))}
+
+    def get_processes(self, ids, *, path_resource_ids=None):
+        """Inspect a path's recipes and the resources named directly in their declarations."""
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 50
+                or any(not isinstance(id, str) or not id.strip() for id in ids)
+                or len(set(ids)) != len(ids)):
+            raise DatasetError('ids must contain 1 to 50 unique process IDs')
+        if path_resource_ids is not None and (
+                not isinstance(path_resource_ids, list) or len(path_resource_ids) != len(ids) + 1
+                or any(not isinstance(rid, str) or not rid.strip() for rid in path_resource_ids)):
+            raise DatasetError('path_resource_ids must contain one more resource ID than process IDs')
+        items, resource_ids = [], set(path_resource_ids or [])
+        with self._connect() as connection, connection:
+            connection.execute('BEGIN')
+            for i, record in enumerate(self._ordered_records(connection, 'processes', ids)):
+                entry = {**self._process_inspection(record), 'recipe_tier': self._recipe_tier(record)}
+                if path_resource_ids is not None:
+                    entry['transition'] = self._transition(connection, record, path_resource_ids[i], path_resource_ids[i + 1])
+                items.append(entry)
+                resource_ids.update(choice['resource_id'] for slot in record['inputs'] for choice in slot['choices']
+                                    if choice.get('resource_id') is not None)
+                resource_ids.update(output['resource_id'] for output in record['outputs'])
+            fields = ('display_name', 'id', 'kind', 'registry_name', 'metadata', 'nbt')
+            resources = [{field: row[field] for field in fields}
+                         for row in self._ordered_records(connection, 'resources', sorted(resource_ids))]
+        result = {'snapshot_id': self.snapshot_id, 'items': items, 'resources': resources}
+        if path_resource_ids is not None:
+            result['transition_scope'] = ('Captured input and output predicates only. Unknown chances are possible. '
+                                          'Matches do not establish executability, yield or all required inputs.')
         return result
 
     def get_group(self, id):
@@ -560,9 +618,12 @@ class Dataset:
             coverage = [json.loads(row[0]) for row in connection.execute("SELECT payload FROM records WHERE collection='coverage' ORDER BY id")]
             return {"snapshot_id": self.snapshot_id, "manifest": json.loads(self._manifest_json), "counts": counts, "coverage": coverage}
 
-    def find_resources(self, *, q="", kind=None, offset=0, limit=50, scope=None, profile_id=None):
+    def find_resources(self, *, q="", kind=None, offset=0, limit=50, scope=None, profile_id=None, include_acquisition=True):
+        """Return ranked resource records, optionally skipping acquisition analysis after pagination."""
         if kind not in (None, "item", "fluid"):
             raise DatasetError("kind must be item or fluid")
+        if not isinstance(include_acquisition, bool):
+            raise DatasetError("include_acquisition must be boolean")
         self._pagination(offset, limit)
         tokens = _search_words(q)
         scope = self._profile_scope(scope, profile_id)
@@ -572,7 +633,7 @@ class Dataset:
                 clause = "json_extract(payload,'$.kind')=?" if kind else "1"
                 page = self._page(connection, "resources", clause + ' AND ' + scoped_clause,
                     ((kind,) if kind else ()) + scoped_values, offset=offset, limit=limit)
-                return self._acquisition_page(connection, page, scope, scoped_clause, scoped_values)
+                return self._acquisition_page(connection, page, scope, scoped_clause, scoped_values, include_acquisition)
             alternatives = self._resource_search_terms(connection, tokens)
             expression = " AND ".join("(" + " OR ".join(f'"{word}"*' for word in sorted(words)) + ")" for words in alternatives)
             clause = "search MATCH ? AND search.collection='resources'"
@@ -594,9 +655,13 @@ class Dataset:
             rows = connection.execute(f"""SELECT records.payload FROM {tables} WHERE {clause}
                 ORDER BY resource_search_rank(resources.id,resources.registry_name,json_extract(records.payload,'$.display_name'),search.text),resource_acquisition_rank(resources.id),resources.id
                 LIMIT ? OFFSET ?""", (*parameters, limit, offset))
-            return self._acquisition_page(connection, {"snapshot_id": self.snapshot_id, "items": [json.loads(row[0]) for row in rows], "total": total, "offset": offset, "limit": limit}, scope, scoped_clause, scoped_values)
+            page = {"snapshot_id": self.snapshot_id, "items": [json.loads(row[0]) for row in rows],
+                    "total": total, "offset": offset, "limit": limit}
+            return self._acquisition_page(connection, page, scope, scoped_clause, scoped_values, include_acquisition)
 
-    def _acquisition_page(self, connection, page, scope, scoped_clause, scoped_values):
+    def _acquisition_page(self, connection, page, scope, scoped_clause, scoped_values, include_acquisition):
+        if not include_acquisition:
+            return page
         from .acquisition import summarize_acquisition
         ids = [item['id'] for item in page['items']]
         scope_key = _json({key: sorted(set(values)) for key, values in (scope or {}).items() if values})
@@ -2210,8 +2275,8 @@ class Dataset:
                         min_tier=None, max_tier=None, unknown_tier_policy='exclude', path_selection='diverse', view='full',
                         terminal_artifact_policy='allow'):
         tier_filter = self._tier_filter(min_tier, max_tier, unknown_tier_policy)
-        if view not in ('full', 'compact', 'concise'):
-            raise DatasetError('view must be full, compact or concise')
+        if view not in ('full', 'compact', 'concise', 'overview'):
+            raise DatasetError('view must be full, compact, concise or overview')
         if path_selection not in ('diverse', 'shortest', 'material'):
             raise DatasetError('path_selection must be diverse, shortest or material')
         if terminal_artifact_policy not in ('allow', 'direct_targets_only'):
@@ -2277,16 +2342,19 @@ class Dataset:
         path_selection, view = request['path_selection'], request['view']
         _, _, group_exclusions, tier_filter = deepcopy(context)
         route, paths, search, limit_reasons, duplicates, branches = snapshot
+        process_ids = sorted({pid for path in paths for pid in path['process_ids']})
+        records = self._ordered_records(connection, 'processes', process_ids)
+        if view == 'overview':
+            from .trace_overview import overview
+            return overview(self, connection, request, snapshot, records, group_exclusions, tier_filter)
         resource_ids = {start_id, target_id}
         processes, edges, input_slots, matching_candidates = {}, {}, {}, {}
         unresolved = set()
 
-        def admit(id):
-            if id in processes:
-                return False
-            record = self._record(connection, "processes", id)
+        for record in records:
+            id = record['id']
             if record["executable"] is False:
-                return False
+                continue
             processes[id] = record
             if connection.execute("SELECT 1 FROM records WHERE collection='processes' AND id=? AND " + self._unresolved_input_clause(), (id,)).fetchone():
                 unresolved.add(id)
@@ -2310,10 +2378,6 @@ class Dataset:
                 resource_ids.add(resource_id)
                 edge = {"source": f"process:{id}", "target": f"resource:{resource_id}", "role": "output"}
                 edges[_json(edge)] = edge
-            return True
-
-        for id in sorted({id for path in paths for id in path["process_ids"]}):
-            admit(id)
 
         coverage = [json.loads(row[0]) for row in connection.execute("SELECT payload FROM records WHERE collection='coverage' ORDER BY id")]
         prepared_counts = search.get('prepared_index', {}).get('counts')
@@ -2413,9 +2477,7 @@ class Dataset:
             elif (resource_id in unresolved_outputs or resource_id in unresolved_boundaries) and leaf["status"] == "unresolved":
                 leaf["reason"] = "Producer inputs, matching or outputs are unresolved"
             leaves.append(leaf)
-        from .flow_index import path_details
-        ordering = self._order_material_paths(paths, resources, processes, route, branches) if path_selection == 'material' else None
-        details = path_details(self, paths, resources, processes, branches) if path_selection == 'material' else []
+        ordering, details = self._path_evidence(connection, path_selection, paths, resources, processes, route, branches)
         detours = self._material_detours(paths, details, resources, processes, matching_candidates) if path_selection == 'material' else None
         result = {"snapshot_id": self.snapshot_id, "start_id": start_id, "target_id": target_id,
                 "resources": [resources[id] for id in sorted(resources)], "processes": [processes[id] for id in sorted(processes)],
@@ -2430,6 +2492,27 @@ class Dataset:
             result['material_detour_analysis'] = detours
         result.update(self._trace_groups(connection, processes, paths, matching_candidates))
         return self._compact_trace(result, connection, view=view) if view != 'full' else result
+
+    def _path_evidence(self, connection, selection, paths, resources, processes, route, branches):
+        if selection != 'material':
+            return None, []
+        from .flow_index import path_details
+        # Cutter preference uses the kinds of *declared* ingredients, including
+        # anchors outside the matched group. Keep ranking independent of view.
+        missing = set()
+        for path in paths:
+            if not path['process_ids']:
+                continue
+            final = processes[path['process_ids'][-1]]
+            if final['family'] == 'gregtech:gt.recipe.cuttingsaw':
+                missing.update(c['resource_id'] for slot in final['inputs'] for c in slot['choices']
+                               if c.get('resource_id') is not None)
+                missing.update(o['resource_id'] for o in final['outputs'])
+        missing.difference_update(resources)
+        if missing:
+            resources = {**resources, **{r['id']: r for r in self._ordered_records(connection, 'resources', sorted(missing))}}
+        ordering = self._order_material_paths(paths, resources, processes, route, branches)
+        return ordering, path_details(self, paths, resources, processes, branches)
 
     def _material_window_cases(self, path, captured, work, limits):
         """Enumerate complete deterministic selected-path ledgers under explicit work bounds."""
