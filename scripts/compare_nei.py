@@ -21,6 +21,7 @@ if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python' / 'src'))
 
 from gtnh_data.artifacts import verified_lines
+from gtnh_data.balance import native_projection_issue
 
 GT_HANDLER = 'gregtech.nei.GTNEIDefaultHandler'
 FURNACE_HANDLER = 'codechicken.nei.recipe.FurnaceRecipeHandler'
@@ -1210,6 +1211,125 @@ def inventory_coverage(snapshot, inventory):
         raise ComparisonError(f'Invalid inventory or canonical artifact: {error}') from error
 
 
+RECIPE_GROUP_LIMIT = 512
+RECIPE_SAMPLE_LIMIT = 3
+
+
+def _family_stats(family):
+    return {'family': family, 'canonical_records': 0,
+        'captured_executability': {'true': 0, 'false': 0, 'unknown': 0},
+        'native_flags': {key: {'true': 0, 'false': 0, 'unknown': 0} for key in ('enabled', 'fake', 'hidden')},
+        'unresolved_inputs': 0, 'unresolved_outputs': 0, 'handler_registration_keys': [],
+        'recipe_groups': {}, 'ungrouped_records': 0}
+
+
+def _input_cause(record, status, decision):
+    conditions = record['conditions']
+    if status == 'unresolved':
+        if conditions.get('custom_inventory_validator') == 'native_unknown':
+            return 'custom_inventory_validator'
+        if conditions.get('native_input_correlation') == 'uninterpreted':
+            return 'keeping_nbt' if conditions.get('keeping_nbt') else 'native_input_correlation'
+        if record['family'] == 'minecraft:crafting' and decision == 'unsupported_native_class':
+            return decision
+        matching = conditions.get('input_matching')
+        if isinstance(matching, str) and matching.endswith('_unresolved'):
+            return matching
+        if 'native_inputs' in conditions:
+            return conditions.get('material_projection', 'native_declaration_only')
+    elif status not in (None, 'resolved_static'):
+        return status
+    if 'unknown_ingredient' in conditions:
+        return 'unknown_ingredient'
+    if any(choice['match']['mode'] == 'native_unknown' for slot in record['inputs'] for choice in slot['choices']):
+        return 'native_unknown_match'
+    return status if status == 'unresolved' else None
+
+
+def _output_cause(record, status, decision):
+    if status in (None, 'resolved_static'):
+        return None
+    if status != 'unresolved':
+        return status
+    if decision:
+        return decision
+    conditions = record['conditions']
+    if conditions.get('unresolved_products'):
+        return 'unresolved_products'
+    if conditions.get('output_quantity_scope'):
+        return conditions['output_quantity_scope']
+    if not record['outputs']:
+        return 'no_canonical_output'
+    if 'native_inputs' in conditions:
+        return 'native_declaration_only'
+    if any(item.get('native_output_semantics') == 'declared_getter_template' for item in record['outputs']):
+        return 'declared_getter_template'
+    return status
+
+
+def _eligibility_cause(record, input_cause, output_cause):
+    conditions = record['conditions']
+    if conditions.get('fake') is True:
+        return 'fake'
+    if conditions.get('enabled') is False:
+        return 'disabled'
+    if record['executable'] is False:
+        return 'executable_false'
+    projection = native_projection_issue(record)
+    if projection:
+        return projection['native_model']
+    if input_cause and output_cause:
+        return 'unresolved_inputs_and_output'
+    if input_cause or output_cause:
+        return 'unresolved_inputs' if input_cause else 'unresolved_output'
+    if record['executable'] is not True:
+        return conditions.get('native_precedence') or conditions.get('machine_behavior') or 'unknown_executability'
+    return None
+
+
+def _recipe_evidence(record):
+    """Keep captured decisions separate from interpretation of accounting eligibility."""
+    conditions, provenance = record['conditions'], record['provenance']
+    display = record['family'].startswith('nei:') or conditions.get('scope') == 'nei_display_only'
+    native_class = conditions.get('native_class') or provenance.get('recipe_class') or provenance.get('native_class')
+    inputs, output = conditions.get('dynamic_inputs'), conditions.get('dynamic_output')
+    if display:
+        input_cause = output_cause = eligibility = 'nei_display_only'
+    else:
+        evidence = conditions.get('native_output_evidence')
+        decision = evidence.get('reason') if isinstance(evidence, dict) else None
+        input_cause = _input_cause(record, inputs, decision)
+        output_cause = _output_cause(record, output, decision)
+        eligibility = _eligibility_cause(record, input_cause, output_cause)
+    return {'source_kind': 'nei_display' if display else 'native_declaration', 'native_class': native_class,
+        'executable': record['executable'], 'dynamic_inputs': inputs, 'dynamic_output': output,
+        'input_cause': input_cause, 'output_cause': output_cause, 'eligibility_cause': eligibility}
+
+
+def _count_recipe(stats, record):
+    def count_flag(counts, value):
+        counts['true' if value is True else 'false' if value is False else 'unknown'] += 1
+
+    stats['canonical_records'] += 1
+    count_flag(stats['captured_executability'], record['executable'])
+    for key, counts in stats['native_flags'].items():
+        count_flag(counts, record['conditions'].get(key))
+    evidence = _recipe_evidence(record)
+    stats['unresolved_inputs'] += evidence['dynamic_inputs'] not in (None, 'resolved_static')
+    stats['unresolved_outputs'] += evidence['dynamic_output'] not in (None, 'resolved_static')
+    groups = stats['recipe_groups']
+    key = tuple(evidence.values())
+    if key not in groups:
+        if len(groups) >= RECIPE_GROUP_LIMIT:
+            stats['ungrouped_records'] += 1
+            return
+        groups[key] = dict(evidence, records=0, sample_process_ids=[])
+    group = groups[key]
+    group['records'] += 1
+    if len(group['sample_process_ids']) < RECIPE_SAMPLE_LIMIT:
+        group['sample_process_ids'].append(record['id'])
+
+
 def _inventory_coverage(snapshot, inventory):
     snapshot, inventory = Path(snapshot), Path(inventory)
     manifest_bytes = (snapshot / 'manifest.json').read_bytes()
@@ -1227,18 +1347,9 @@ def _inventory_coverage(snapshot, inventory):
         for record in _records(snapshot, filename, manifest['files']):
             if filename == 'processes.jsonl.gz':
                 family = record['family']
-                stats = families.setdefault(family, {'family': family, 'canonical_records': 0,
-                    'captured_executability': {'true': 0, 'false': 0, 'unknown': 0},
-                    'native_flags': {key: {'true': 0, 'false': 0, 'unknown': 0} for key in ('enabled', 'fake', 'hidden')}, 'unresolved_inputs': 0,
-                    'unresolved_outputs': 0, 'handler_registration_keys': []})
-                stats['canonical_records'] += 1
-                stats['captured_executability']['true' if record['executable'] is True else 'false' if record['executable'] is False else 'unknown'] += 1
-                for key, values in stats['native_flags'].items():
-                    value = record['conditions'].get(key)
-                    values['true' if value is True else 'false' if value is False else 'unknown'] += 1
-                for field in ('inputs', 'outputs'):
-                    status = record['conditions'].get('dynamic_' + ('output' if field == 'outputs' else 'inputs'))
-                    stats['unresolved_' + field] += status is not None and status != 'resolved_static'
+                if family not in families:
+                    families[family] = _family_stats(family)
+                _count_recipe(families[family], record)
             elif filename == 'coverage.jsonl.gz':
                 domains.append(record)
             elif filename == 'sources.jsonl.gz':
@@ -1250,10 +1361,7 @@ def _inventory_coverage(snapshot, inventory):
         if domain['domain'].startswith('gregtech.map:'):
             family = 'gregtech:' + domain['domain'][len('gregtech.map:'):]
             gt_domains[family] = domain['domain']
-            families.setdefault(family, {'family': family, 'canonical_records': 0,
-                'captured_executability': {'true': 0, 'false': 0, 'unknown': 0},
-                'native_flags': {key: {'true': 0, 'false': 0, 'unknown': 0} for key in ('enabled', 'fake', 'hidden')}, 'unresolved_inputs': 0,
-                'unresolved_outputs': 0, 'handler_registration_keys': []})
+            families.setdefault(family, _family_stats(family))
     family_domains = {binding[1]: binding[2] for binding in INVENTORY_BINDINGS.values()}
     family_domains.update(gt_domains)
     family_domains.update({family: family for _, family, _ in NATIVE_CATALOGS.values()})
@@ -1265,6 +1373,7 @@ def _inventory_coverage(snapshot, inventory):
     for family, stats in families.items():
         domain = family_domains.get(family)
         stats['coverage'] = by_domain[domain] if domain else []
+        stats['recipe_groups'] = sorted(stats['recipe_groups'].values(), key=lambda group: -group['records'])
     counts = Counter()
     result_rows = []
     for original in rows:
@@ -1346,11 +1455,15 @@ def _inventory_coverage(snapshot, inventory):
             'distinct_instances': len({row['object_key'] for row in rows if row['object_key'] is not None}),
             'distinct_classes': len({row['native_class'] for row in rows if row['native_class'] is not None}),
             'capture_status': dict(counts)}, 'canonical_sources': {'families': sorted(families.values(), key=lambda value: value['family']),
+            'recipe_group_limits': {'groups_per_family': RECIPE_GROUP_LIMIT, 'samples_per_group': RECIPE_SAMPLE_LIMIT},
             'coverage': domains, 'acquisition': [{'kind': key[0], 'owner': key[1], 'status': key[2], 'records': count}
                 for key, count in sorted(acquisition.items(), key=lambda item: str(item[0]))]},
         'gaps': [{'registration_key': row['registration_key'], 'status': row['capture']['status'],
                  'reason': row['capture']['reason']} for row in result_rows if row['capture']['status'] not in ('covered_declarations', 'informational', 'out_of_scope')],
-        'limitations': ['Every row is a registration, not a recipe or missing-recipe count',
+        'limitations': ['Every handler row is a registration, not a recipe or missing-recipe count',
+            'Recipe groups count canonical records once per family. Unknown evidence does not establish missing recipes',
+            'Eligibility causes identify one observed limitation per group. A null cause does not certify execution or accounting validity',
+            'Family unresolved totals use dynamic flags. Input causes also include unknown ingredients and native matching',
             'Duplicate registrations share canonical source counts. Do not sum those counts as distinct recipes',
             'Display-only counts do not verify native transactions or all custom-rendered fields', 'Unknown source mappings do not prove missing adapters', 'Inventory-only capture does not verify recipe presentation']}
 
@@ -1416,6 +1529,24 @@ def inventory_markdown(report):
     for family in report['canonical_sources']['families']:
         lines.append('| ' + ' | '.join(cell(value) for value in (family['family'], family['canonical_records'],
             ', '.join(family['handler_registration_keys']) or 'unbound')) + ' |')
+    limits = report['canonical_sources']['recipe_group_limits']
+    lines += ['', '## Recipe coverage by family and captured class', '',
+        'Each canonical process counts once. NEI displays identify handler classes and do not verify native transactions.',
+        'Inputs and outputs show captured limitations or an explicit static decision. Unknown evidence does not establish missing recipes.',
+        'Eligibility shows one observed limitation. A blank cause does not certify execution or accounting validity.',
+        f"The first {limits['groups_per_family']} groups per family retain up to {limits['samples_per_group']} "
+        'process IDs each in snapshot order. Additional records outside those groups are tallied separately.', '',
+        '| Family | Source | Captured class | Records | Executable | Inputs | Output | Eligibility cause | Sample process IDs |',
+        '|---|---|---|---|---|---|---|---|---|']
+    for family in report['canonical_sources']['families']:
+        for group in family['recipe_groups']:
+            values = (family['family'], group['source_kind'], group['native_class'] or 'unknown', group['records'],
+                'unknown' if group['executable'] is None else str(group['executable']).lower(),
+                group['input_cause'] or group['dynamic_inputs'] or '', group['output_cause'] or group['dynamic_output'] or '',
+                group['eligibility_cause'] or '', ', '.join(group['sample_process_ids']))
+            lines.append('| ' + ' | '.join(cell(value) for value in values) + ' |')
+        if family['ungrouped_records']:
+            lines.append(f"| {cell(family['family'])} | group limit reached | | {family['ungrouped_records']} | | | | | |")
     lines += ['', '## Canonical coverage evidence', '', '| Domain | Status | Records | Reason |', '|---|---|---|---|']
     for domain in report['canonical_sources']['coverage']:
         lines.append('| ' + ' | '.join(cell(domain[key]) for key in ('domain', 'status', 'records', 'reason')) + ' |')

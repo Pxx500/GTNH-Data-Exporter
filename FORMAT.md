@@ -708,6 +708,13 @@ An unavailable source and an observed empty native registry have distinct
 statuses, `source_unavailable` and `empty_native`. Neither establishes
 positive declaration coverage.
 
+In the JSON report, `canonical_sources.families[].recipe_groups` groups records
+by source kind, native class, executable and dynamic flags, and observed input,
+output and eligibility limitations. The first 512 groups per family retain up
+to three sample process IDs each, in snapshot order. `ungrouped_records` counts
+overflow. A null cause means no such limitation was identified by this report.
+It does not certify execution. NEI displays stay separate from native recipes.
+
 ## Dataset operations
 
 The same operations serve HTTP, CLI and MCP. Opening a Dataset fixes one

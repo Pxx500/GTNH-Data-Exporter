@@ -110,6 +110,94 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(report['handlers'][2]['registration'], 'usagehandlers')
         self.assertTrue(all(row['comparison_verification']['status'] == 'not_performed' for row in report['handlers']))
         self.assertEqual(report['canonical_sources']['families'][0]['handler_registration_keys'], ['h0', 'h1'])
+        self.assertEqual(report['canonical_sources']['families'][0]['recipe_groups'][0]['records'], 1)
+
+    def recipe_inventory(self, recipes):
+        directory, reference = self.inventory_fixture()
+        self.replace_records(directory, 'processes.jsonl.gz', recipes, 'manifest.json')
+        summary_path = reference / 'summary.json'
+        summary = json.loads(summary_path.read_text())
+        summary['canonical_files'] = json.loads((directory / 'manifest.json').read_text())['files']
+        summary_path.write_text(json.dumps(summary))
+        return comparison.inventory_coverage(directory, reference)
+
+    def test_inventory_recipe_groups_separate_crafting_decisions_and_bound_samples(self):
+        def craft(id, name, reason, **conditions):
+            return process(id, [], ['out'], family='minecraft:crafting', executable=None, conditions={
+                'native_class': name, 'dynamic_output': 'unresolved', 'native_output_evidence': {'reason': reason},
+                **conditions})
+
+        shaped = 'gregtech.api.util.GTShapedRecipe'
+        universal = 'com.dreammaster.recipes.ShapedUniversalRecipe'
+        recipes = [craft(f'tag{i}', shaped, 'tagged_output') for i in range(6)]
+        recipes += [craft('update', shaped, 'native_item_update'),
+            craft('validator', 'gregtech.api.util.GTShapelessRecipe', 'verified_no_output_transformations',
+                  dynamic_inputs='unresolved', dynamic_output='resolved_static', custom_inventory_validator='native_unknown'),
+            craft('universal', universal, 'unsupported_native_class', dynamic_inputs='unresolved'),
+            craft('mod', 'mod.ShapedRecipe', 'unsupported_native_class', dynamic_inputs='unresolved')]
+        report = self.recipe_inventory(recipes)
+        family = next(row for row in report['canonical_sources']['families'] if row['family'] == 'minecraft:crafting')
+        self.assertEqual((family['unresolved_inputs'], family['unresolved_outputs']), (3, 9))
+        groups = family['recipe_groups']
+        self.assertEqual([group['records'] for group in groups], [6, 1, 1, 1, 1])
+        self.assertEqual(groups[0]['sample_process_ids'], ['tag0', 'tag1', 'tag2'])
+        self.assertEqual([g['output_cause'] for g in groups[:3]], ['tagged_output', 'native_item_update', None])
+        self.assertEqual(groups[2]['input_cause'], 'custom_inventory_validator')
+        self.assertEqual(groups[2]['eligibility_cause'], 'unresolved_inputs')
+        self.assertEqual(groups[3]['native_class'], universal)
+        self.assertEqual(groups[3]['input_cause'], 'unsupported_native_class')
+        self.assertEqual(groups[4]['output_cause'], 'unsupported_native_class')
+        markdown = comparison.inventory_markdown(report)
+        self.assertIn('tagged_output | unresolved_output | tag0, tag1, tag2', markdown)
+        self.assertIn('custom_inventory_validator | resolved_static | unresolved_inputs | validator', markdown)
+        self.assertNotIn('tag3', markdown)
+
+    def test_inventory_recipe_evidence_separates_displays_projections_and_unknowns(self):
+        gt = process('gt', [], ['out'], family='gregtech:gt.recipe.spaceMining',
+            conditions={'native_metadata': {'data': {'type': 'gtnhintergalactic.recipe.SpaceMiningData'}}})
+        gt['provenance'] = {'owner': 'GTRecipe', 'map': 'gt.recipe.spaceMining', 'recipe_class': 'GTRecipe'}
+        recipes = [gt, process('unknown', [], [], executable=None),
+            process('fake', [], [], executable=False, conditions={'fake': True}),
+            process('off', [], [], executable=False, conditions={'enabled': False}),
+            process('hidden', [], [], conditions={'hidden': True}),
+            process('match', [slot(choice('out', 'native_unknown'))], ['out']),
+            process('mod', [], ['out'], executable=None, conditions={'dynamic_inputs': 'uninterpreted_native_subclass'}),
+            process('declaration', [], ['out'], family='tconstruct:casting_table', executable=None, conditions={
+                'native_class': 'tconstruct.library.crafting.CastingRecipe', 'native_inputs': [],
+                'dynamic_inputs': 'unresolved', 'dynamic_output': 'unresolved'}),
+            process('view', [], ['out'], family='nei:mod.Handler', executable=None, conditions={
+                'native_class': 'mod.Handler', 'scope': 'nei_display_only', 'dynamic_inputs': 'unresolved',
+                'dynamic_output': 'unresolved', 'native_inputs': []})]
+        report = self.recipe_inventory(recipes)
+        groups = {g['sample_process_ids'][0]: g for f in report['canonical_sources']['families'] for g in f['recipe_groups']}
+        self.assertEqual(groups['gt']['native_class'], 'GTRecipe')
+        self.assertEqual(groups['gt']['eligibility_cause'], 'gtnhintergalactic.recipe.SpaceMiningData')
+        self.assertIsNone(groups['unknown']['native_class'])
+        self.assertEqual(groups['unknown']['eligibility_cause'], 'unknown_executability')
+        self.assertEqual(groups['fake']['eligibility_cause'], 'fake')
+        self.assertEqual(groups['off']['eligibility_cause'], 'disabled')
+        self.assertIsNone(groups['hidden']['eligibility_cause'])
+        self.assertEqual(groups['match']['input_cause'], 'native_unknown_match')
+        self.assertEqual(groups['mod']['input_cause'], 'uninterpreted_native_subclass')
+        self.assertEqual(groups['mod']['source_kind'], 'native_declaration')
+        self.assertEqual(groups['declaration']['input_cause'], 'native_declaration_only')
+        self.assertEqual(groups['declaration']['output_cause'], 'native_declaration_only')
+        self.assertEqual(groups['declaration']['eligibility_cause'], 'unresolved_inputs_and_output')
+        self.assertEqual(groups['view']['source_kind'], 'nei_display')
+        self.assertEqual(groups['view']['eligibility_cause'], 'nei_display_only')
+        self.assertNotIn('adapter_missing', report['counts']['capture_status'])
+
+    def test_inventory_recipe_group_limit_keeps_counting_known_groups_and_family_totals(self):
+        limit = comparison.RECIPE_GROUP_LIMIT
+        recipes = [process(f'p{i}', [], [], conditions={'native_class': f'class{i}'}) for i in range(limit + 2)]
+        recipes.append(process('repeat', [], [], conditions={'native_class': 'class0'}))
+        report = self.recipe_inventory(recipes)
+        family = report['canonical_sources']['families'][0]
+        self.assertEqual(family['canonical_records'], limit + 3)
+        self.assertEqual(len(family['recipe_groups']), limit)
+        self.assertEqual(family['recipe_groups'][0]['sample_process_ids'], ['p0', 'repeat'])
+        self.assertEqual(family['ungrouped_records'], 2)
+        self.assertIn('group limit reached | | 2', comparison.inventory_markdown(report))
 
     def test_inventory_gt_subclass_associates_declared_map_only_with_verified_base_artifact(self):
         directory, reference = self.inventory_fixture()
@@ -263,6 +351,7 @@ class ComparisonTests(unittest.TestCase):
         report = comparison.inventory_coverage(directory, reference)
         families = {row['family']: row for row in report['canonical_sources']['families']}
         self.assertEqual(families['gregtech:gt.recipe.empty']['canonical_records'], 0)
+        self.assertEqual(families['gregtech:gt.recipe.empty']['recipe_groups'], [])
         self.assertEqual(families['other:hidden']['handler_registration_keys'], [])
         self.assertEqual(report['handlers'][2]['capture']['status'], 'adapter_missing')
         self.assertEqual(report['handlers'][2]['capture']['sources'], [])
