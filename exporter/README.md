@@ -131,11 +131,13 @@ report with `python scripts/compare_nei.py PATH_TO_SNAPSHOT --mode coverage
   shapeless recipes retain `native_unknown` matching with declared anchors,
   because NBT correlation and the private shapeless inventory validator are
   not evaluated. Other subclasses remain opaque
-- GT crafting outputs are native templates with `dynamic_output=unresolved`,
-  unknown chance and unknown execution status. Native item updates, electric
-  charge transfer and configured enchantments are not evaluated. The query
-  engine can use the declared catalog for lookup but excludes these output
-  templates from confirmed material paths
+- Exact GT shaped recipes can retain a declared NBT tag when there is no
+  input NBT transfer, configured enchantment, electric charge transfer or
+  native change to the result. For the standard GregTech and Detrav generated
+  tools, both native updates on a detached copy must preserve item, count,
+  damage and NBT. The capture records these checks in `native_output_evidence`.
+  Tagged GT shapeless outputs remain unresolved. Unverified templates retain
+  unknown chance and stay outside confirmed material paths
 - Unregistered native item inputs retain their class, amount, metadata, typed
   NBT and display name as `native_unknown`. They have no fabricated registry ID
 - Active GT normal/small ore lists and underground-fluid config rules are

@@ -6,16 +6,20 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import cpw.mods.fml.relauncher.ReflectionHelper;
+import detrav.items.DetravMetaGeneratedTool01;
 import gregtech.api.items.GTGenericItem;
 import gregtech.api.items.MetaBaseItem;
+import gregtech.api.items.MetaGeneratedTool;
 import gregtech.api.util.GTShapedRecipe;
 import gregtech.api.util.GTShapelessRecipe;
+import gregtech.common.items.MetaGeneratedTool01;
 import ic2.api.item.IElectricItem;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import net.minecraft.enchantment.Enchantment;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -88,22 +92,43 @@ final class CraftingCapture {
         if (keepingNBT) return "keeping_nbt";
         if (overwriteNBT) return "overwrite_nbt";
         if (output == null || output.stackSize <= 0) return "missing_or_nonpositive_output";
-        if (output.hasTagCompound()) return "tagged_output";
+        if (output.hasTagCompound() && recipe.getClass() == GTShapelessRecipe.class) return "tagged_output";
         if (enchantments != null) return "configured_enchantments";
         Item item = output.getItem();
         if (item == null) return "missing_output_item";
-        if (item instanceof IElectricItem electric && electric.getTier(output.copy()) < Integer.MAX_VALUE)
-            return "electric_charge_transfer";
-        if (!(item instanceof GTGenericItem)) return null;
         try {
+            if (item instanceof IElectricItem electric && electric.getTier(output.copy()) < Integer.MAX_VALUE)
+                return "electric_charge_transfer";
+            if (!(item instanceof GTGenericItem)) return null;
             Class<?> updateOwner = item.getClass().getMethod("isItemStackUsable", ItemStack.class).getDeclaringClass();
             if (updateOwner == GTGenericItem.class) return null;
             if (updateOwner == MetaBaseItem.class && item instanceof MetaBaseItem base
-                && base.mapEachBehavior(output, behavior -> Boolean.TRUE).isEmpty()) return null;
+                && base.mapEachBehavior(output.copy(), behavior -> Boolean.TRUE).isEmpty()) return null;
+            if (recipe.getClass() == GTShapedRecipe.class && updateOwner == MetaGeneratedTool.class
+                && (item.getClass() == MetaGeneratedTool01.class || item.getClass() == DetravMetaGeneratedTool01.class)) {
+                MetaGeneratedTool tool = (MetaGeneratedTool) item;
+                return toolUpdateRejection(output, tool::isItemStackUsable, flags);
+            }
             return "native_item_update";
-        } catch (NoSuchMethodException unknownUpdate) {
+        } catch (NoSuchMethodException | RuntimeException unknownUpdate) {
+            flags.addProperty("update_check_error", unknownUpdate.getClass().getName());
             return "unknown_native_item_update";
         }
+    }
+
+    // GTShapedRecipe updates the copied stack once before and once after the charge and enchantment steps
+    static String toolUpdateRejection(ItemStack declared, Consumer<ItemStack> update, JsonObject flags) {
+        ItemStack copy = declared.copy();
+        update.accept(copy);
+        boolean first = ItemStack.areItemStacksEqual(declared, copy);
+        flags.addProperty("first_tool_update_unchanged", first);
+        if (!first) return "native_item_update";
+        if (copy.getItem() instanceof IElectricItem electric && electric.getTier(copy) < Integer.MAX_VALUE)
+            return "electric_charge_transfer";
+        update.accept(copy);
+        boolean second = ItemStack.areItemStacksEqual(declared, copy);
+        flags.addProperty("second_tool_update_unchanged", second);
+        return second ? null : "native_item_update";
     }
 
     static JsonObject outputConditions(IRecipe recipe) {
@@ -174,7 +199,7 @@ final class CraftingCapture {
             if (gtTemplate) {
                 JsonObject outputConditions = outputConditions(recipe);
                 staticGtOutput = "resolved_static".equals(outputConditions.get("dynamic_output").getAsString());
-                  known = staticGtOutput && !nativeMatchingUnknown;
+                known = staticGtOutput && !nativeMatchingUnknown;
                 conditions.addProperty("declared_inputs", "captured");
                 for (Map.Entry<String, JsonElement> field : outputConditions.entrySet()) {
                     conditions.add(field.getKey(), field.getValue());
@@ -230,7 +255,7 @@ final class CraftingCapture {
         capture.coverage("minecraft.crafting", "partial", count,
             "All IRecipe records catalogued. Vanilla/Forge and verified static exact GT shaped outputs interpreted. Dynamic GT matching/output, container accounting and other subclasses unresolved");
         capture.coverage("minecraft.crafting.gt_shaped_declared", "partial", gtShaped,
-            "Exact GTShapedRecipe declared slots captured. Non-NBT, non-electric outputs without configured enchantments or native update behaviors are static. Container and tool accounting remains unresolved");
+            "Exact GTShapedRecipe slots captured. Static outputs require no input NBT transfer, charge transfer, configured enchantments or changes from native updates. Container and tool accounting remains unresolved");
         capture.coverage("minecraft.crafting.gt_shapeless_declared", "partial", gtShapeless,
               "Exact GTShapelessRecipe declared slots and output decision facts captured. Verified no-op output transformations are static. Private inventory validator and input matching remain unresolved");
     }

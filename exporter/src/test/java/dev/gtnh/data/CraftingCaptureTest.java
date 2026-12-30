@@ -2,6 +2,7 @@ package dev.gtnh.data;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import com.google.gson.JsonObject;
@@ -54,8 +55,39 @@ public class CraftingCaptureTest {
         assertFalse(CraftingCapture.hasStaticOutput(new GTShapedRecipe(output, true, false,
             new Enchantment[] {null}, new int[] {1}, "P", 'P', input)));
         output.setTagCompound(new NBTTagCompound());
-        assertFalse(CraftingCapture.hasStaticOutput(new GTShapedRecipe(output, true, false, null, null,
+        assertTrue(CraftingCapture.hasStaticOutput(new GTShapedRecipe(output, true, false, null, null,
             "P", 'P', input)));
+        output.getTagCompound().setTag("ench", new NBTTagList());
+        assertTrue(CraftingCapture.hasStaticOutput(new GTShapedRecipe(output, true, false, null, null, "P", 'P', input)));
+        assertFalse(CraftingCapture.hasStaticOutput(new GTShapedRecipe(output, true, true, null, null, "P", 'P', input)));
+        assertFalse(CraftingCapture.hasStaticOutput(new GTShapedRecipe(output, true, false,
+            new Enchantment[] {null}, new int[] {1}, "P", 'P', input)));
+        assertFalse(CraftingCapture.hasStaticOutput(new GTShapelessRecipe(output, true, false, false, null, null, input)));
+    }
+
+    @Test
+    public void toolUpdatesMustPreserveTheEntireDeclarationOnBothPasses() {
+        ItemStack declared = new ItemStack(new Item(), 1, 0);
+        NBTTagCompound stats = new NBTTagCompound();
+        stats.setInteger("damage", 7);
+        declared.setTagCompound(new NBTTagCompound());
+        declared.getTagCompound().setTag("GT.ToolStats", stats);
+        JsonObject flags = new JsonObject();
+        assertNull(CraftingCapture.toolUpdateRejection(declared, stack -> {}, flags));
+        assertTrue(flags.get("first_tool_update_unchanged").getAsBoolean());
+        assertTrue(flags.get("second_tool_update_unchanged").getAsBoolean());
+        assertEquals("native_item_update", CraftingCapture.toolUpdateRejection(declared,
+            stack -> stack.getTagCompound().getCompoundTag("GT.ToolStats").setByte("damage", (byte) 7), new JsonObject()));
+        assertEquals("native_item_update", CraftingCapture.toolUpdateRejection(declared,
+            stack -> stack.stackSize++, new JsonObject()));
+        JsonObject second = new JsonObject();
+        assertEquals("native_item_update", CraftingCapture.toolUpdateRejection(declared, stack -> {
+            if (second.has("first_tool_update_unchanged")) stack.setItemDamage(2);
+        }, second));
+        assertFalse(second.get("second_tool_update_unchanged").getAsBoolean());
+        assertTrue(stats.hasKey("damage", 3));
+        assertEquals(1, declared.stackSize);
+        assertEquals(0, declared.getItemDamage());
     }
 
     @Test
@@ -143,6 +175,7 @@ public class CraftingCaptureTest {
     @Test
     public void electricOutputChargeTransferRemainsUnresolved() {
         ItemStack output = new ItemStack(new ElectricOutput(), 1, 0);
+        output.setTagCompound(new NBTTagCompound());
         assertFalse(CraftingCapture.hasStaticOutput(new GTShapedRecipe(output, true, false, null, null,
             "P", 'P', new ItemStack(new Item(), 1, 0))));
     }
