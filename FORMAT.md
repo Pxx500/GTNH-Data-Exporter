@@ -743,6 +743,40 @@ and `output_indices` includes zero-chance declarations. `potential_flow`
 requires possible consumption and a possible output. Unknown probabilities are
 possible. This local predicate check does not evaluate all recipe conditions.
 
+`inspect_process_source(id)` returns a registry host, implementation class
+where known, native model, source search terms and output decisions. Artifact
+bindings require one matching mod entry, version, JAR source and SHA-256 in
+the manifest. A registry host and an NEI handler do not prove ownership of
+individual recipes. Registration evidence preserves the first six frames
+of each captured trace. Up to eight declared outputs list at most twelve
+top-level NBT keys each, omitting keys longer than 96 characters. Omission
+counts refer to the captured data. No native code runs during inspection.
+
+Registry MCP exposes `compare_snapshots(snapshot_id, other_snapshot_id, ...)`.
+It maps identities by kind, registry name, metadata and typed NBT. Producer
+comparison by `output_id` matches a multiset of ordered declarations, including
+input group members and conditions, excluding outer IDs, display names
+and provenance. Typed item and fluid stacks in native metadata and special
+items, plus assembly line research items, use mapped identities. Other
+condition values compare literally, including run-specific native text.
+It returns counts and up to `limit` IDs per side (default 10,
+range 1 to 50). A change in one declaration can yield two unmatched IDs.
+For paths, supply 1 to 20 `process_ids` and one more `path_resource_ids`
+entry instead. Each adjacent pair must have a possible consumption and output
+in the original declaration. The other capture may contain exact declarations,
+other transitions, no match or no corresponding resource. Each step retains
+up to `limit` matches or candidates. Each comparison streams up to 4096
+producers per output and checks the concrete source predicate before comparing
+path declarations. Larger sets return `producer_limit` without a partial diff.
+These checks cover declarations, including potentially disabled and unresolved
+records. They do not compare whole packs or establish feasibility.
+
+Empty traces in every view include `diagnostics`. It distinguishes bounded
+searches from `not_found`, identifies endpoint conflicts and, when there is
+no early conflict, samples up to three indexed processes at each endpoint.
+Missing predicates, tier exclusions and local flow checks are sample evidence.
+Without prepared counts, failed searches mark unresolved coverage unmeasured.
+
 Progressive material queries use `start_trace_search`, `get_trace_search`,
 `pause_trace_search`, `continue_trace_search` and `close_trace_search`.
 Their job envelope is `{job_id, snapshot_id, revision, status, phase,

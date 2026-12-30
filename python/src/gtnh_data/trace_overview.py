@@ -27,7 +27,7 @@ def _path_summary(detail):
     return summary
 
 
-def overview(dataset, connection, request, snapshot, records, group_exclusions, tier_filter):
+def overview(dataset, connection, request, snapshot, records, group_exclusions, tier_filter, counts):
     """Keep ordered witnesses and bounds. An omitted cofeed is never an inferred free input."""
     route, paths, search, limits, duplicates, branches = snapshot
     processes = {p['id']: p for p in records}
@@ -44,7 +44,6 @@ def overview(dataset, connection, request, snapshot, records, group_exclusions, 
     if 'requirement_classes' in search:
         progress['requirement_classes'] = {key: search['requirement_classes'][key]
             for key in ('known_classes', 'represented_classes', 'unresolved_jobs', 'represented_unresolved_jobs')}
-    counts = search.get('prepared_index', {}).get('counts', {})
     coverage = dict(connection.execute("""
         SELECT json_extract(payload,'$.status'), COUNT(*) FROM records WHERE collection='coverage' GROUP BY 1
     """))
@@ -63,7 +62,8 @@ def overview(dataset, connection, request, snapshot, records, group_exclusions, 
             'duplicate_recipe_count': sum(len(row['duplicate_ids']) for row in duplicates),
             'limitations': 'Paths omit cofeeds, predicates, conditions, cycles and sources. '
                            'Unresolved declarations can hide routes. No execution or balance is proven.',
-            'inspect': 'Use get_processes(ids=process_ids, path_resource_ids=resource_ids) or view=compact.'}}
+            'inspect': ('Use get_processes(ids=process_ids, path_resource_ids=resource_ids) or view=compact.'
+                        if paths else 'Check diagnostics and limit_reasons. Inspect sampled IDs with get_processes.')}}
     if ordering is not None:
         result['path_ordering'] = {'policy': ordering['policy'], 'changed': ordering['changed']}
     return result

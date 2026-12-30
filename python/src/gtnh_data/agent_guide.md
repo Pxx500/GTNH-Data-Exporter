@@ -115,6 +115,54 @@ process into consecutive batches and repeat the boundary resource between them.
 An empty path has no recipe to inspect. Omit `path_resource_ids` to inspect
 unrelated recipes together. Every ID must exist in the selected snapshot.
 
+## Find the native code behind a process
+
+Call `inspect_process_source(id=...)` on a process from a path, lookup or
+failed search. Use `search_terms` to locate candidate code in the matching
+mod revision. Check the role in `artifact`. A registry host can contain
+another mod's recipes. A display handler explains an NEI view. Neither
+identifies where the recipe was registered. `verified_manifest` identifies a
+captured JAR entry and digest, without inspecting local source or JAR files.
+When present, `registration.traces` may describe recipe copies. Preserve their
+scope. If registration was not captured, do not infer a file or line number.
+
+For dynamic crafting, inspect `output_decision.native_output_evidence` and
+`declared_outputs`. Top-level tag keys describe the template. Use
+`get_resource` for full typed values. An unresolved template can differ from
+the result of running the recipe.
+
+## Investigate an empty trace
+
+Read `route`, `limit_reasons` and `diagnostics` together. A bounded search
+can miss a route. Correct request conflicts in `blockers` first. Otherwise
+inspect `start_inputs` and `target_outputs` for up to three examples each.
+Use `has_more` and follow up with `find_processes`. A local tier exclusion
+or unresolved output describes that sample alone. Literal references under
+`unresolved_start_reference_samples` do not establish ingredient matches.
+These checks do not prove which intermediate step is missing.
+
+## Compare recipe changes between registered snapshots
+
+In registry mode, take both IDs from `list_snapshots`. Use `compare_snapshots`
+with `snapshot_id` as the original capture and `other_snapshot_id` as the
+comparison capture. Supply all resource and process IDs from the original.
+
+- Pass `output_id` alone to compare captured producers. Check
+  `only_here_count`, `only_there_count` and the corresponding sample IDs.
+  An edited recipe can appear on both sides. Inspect each ID in its own snapshot.
+- Alternatively pass one trace path as `process_ids` and `path_resource_ids`.
+  Split paths longer than 20 processes at a shared boundary resource.
+  `declaration_found` means the same declaration still accepts this step.
+  `other_transitions` lists candidates for that pair, including possible
+  changes in quantities, conditions or eligibility. They need not be edits of
+  the original. Check `get_processes` before relying on any candidate.
+
+The comparison preserves typed NBT, group membership and duplicate counts.
+Ordered choices and opaque condition values compare literally. Differences
+can reflect exporter or coverage changes. A missing exact identity, a producer
+limit or a missing transition cannot establish that the pack has no alternative
+route. Run a fresh trace in the second snapshot to find other paths.
+
 ## Inspect a material search while it runs
 
 Use `start_trace_search` for a material query whose results may improve during

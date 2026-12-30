@@ -533,6 +533,10 @@ class Dataset:
             result['projection_issue'] = issue
         return result
 
+    def inspect_process_source(self, id):
+        from .process_source import inspect_process_source
+        return inspect_process_source(self, id)
+
     def get_process(self, id):
         with self._connect() as connection:
             record = self._record(connection, 'processes', id)
@@ -2338,15 +2342,28 @@ class Dataset:
             return self._render_trace(connection, request, context, snapshot)
 
     def _render_trace(self, connection, request, context, snapshot):
-        start_id, target_id = request['start_id'], request['target_id']
-        path_selection, view = request['path_selection'], request['view']
-        _, _, group_exclusions, tier_filter = deepcopy(context)
-        route, paths, search, limit_reasons, duplicates, branches = snapshot
+        _, paths, search, limits, _, _ = snapshot
+        required, excluded, group_exclusions, tier_filter = deepcopy(context)
+        counts = search.get('prepared_index', {}).get('counts', {})
+        if not paths and not counts:
+            # Avoid scanning every process to explain a failed non-material search
+            counts = self.flow_index_status().get('counts', {})
         process_ids = sorted({pid for path in paths for pid in path['process_ids']})
         records = self._ordered_records(connection, 'processes', process_ids)
-        if view == 'overview':
+        if request['view'] == 'overview':
             from .trace_overview import overview
-            return overview(self, connection, request, snapshot, records, group_exclusions, tier_filter)
+            result = overview(self, connection, request, snapshot, records, group_exclusions, tier_filter, counts)
+        else:
+            result = self._trace_graph(connection, request, snapshot, records, group_exclusions, tier_filter, counts)
+        if not paths:
+            from .trace_diagnostics import diagnose
+            result['diagnostics'] = diagnose(self, connection, request, required, excluded, tier_filter, search, limits)
+        return result
+
+    def _trace_graph(self, connection, request, snapshot, records, group_exclusions, tier_filter, prepared_counts):
+        start_id, target_id = request['start_id'], request['target_id']
+        path_selection, view = request['path_selection'], request['view']
+        route, paths, search, limit_reasons, duplicates, branches = snapshot
         resource_ids = {start_id, target_id}
         processes, edges, input_slots, matching_candidates = {}, {}, {}, {}
         unresolved = set()
@@ -2380,14 +2397,22 @@ class Dataset:
                 edges[_json(edge)] = edge
 
         coverage = [json.loads(row[0]) for row in connection.execute("SELECT payload FROM records WHERE collection='coverage' ORDER BY id")]
-        prepared_counts = search.get('prepared_index', {}).get('counts')
-        unsupported_count = prepared_counts['unresolved_inputs'] if prepared_counts is not None else connection.execute("SELECT COUNT(*) FROM records WHERE collection='processes' AND " + self._unresolved_input_clause()).fetchone()[0]
+        if paths and not prepared_counts:
+            prepared_counts = {
+                'unresolved_inputs': connection.execute("SELECT COUNT(*) FROM records WHERE collection='processes' AND "
+                                                        + self._unresolved_input_clause()).fetchone()[0],
+                'unresolved_outputs': connection.execute("SELECT COUNT(*) FROM records WHERE collection='processes' AND "
+                    "json_extract(payload,'$.conditions.dynamic_output')='unresolved'").fetchone()[0]}
+        if not prepared_counts:
+            coverage.append({'id': 'dataset:unavailable-counts', 'domain': 'trace.coverage', 'status': 'partial',
+                             'records': 0, 'reason': 'Prepared unresolved input and output counts are unavailable',
+                             'provenance': {'owner': 'Dataset'}})
+        unsupported_count = prepared_counts.get('unresolved_inputs')
         if unsupported_count:
             coverage.append({"id": "dataset:unresolved-matching", "domain": "trace.matching", "status": "partial",
                              "records": unsupported_count, "reason": "Unsupported ingredient predicates can leave undiscovered routes in this snapshot",
                              "provenance": {"owner": "Dataset"}})
-        unresolved_output_count = prepared_counts['unresolved_outputs'] if prepared_counts is not None else connection.execute("SELECT COUNT(*) FROM records WHERE collection='processes' AND "
-                                                    "json_extract(payload,'$.conditions.dynamic_output')='unresolved'").fetchone()[0]
+        unresolved_output_count = prepared_counts.get('unresolved_outputs')
         if unresolved_output_count:
             coverage.append({"id": "dataset:unresolved-outputs", "domain": "trace.outputs", "status": "partial",
                              "records": unresolved_output_count, "reason": "Unresolved dynamic outputs cannot establish material paths",

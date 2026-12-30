@@ -143,7 +143,7 @@ SnapshotRegistry(sys.argv[1]).register_snapshot(database_path=sys.argv[2], name=
                     async with ClientSession(read, write, read_timeout_seconds=15) as session:
                         await session.initialize()
                         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
-                        self.assertEqual(len(tools), 34)
+                        self.assertEqual(len(tools), 36)
                         self.assertTrue(tools['get_processes'].annotations.read_only_hint)
                         for name, tool in tools.items():
                             if name not in ('list_snapshots', 'register_snapshot'):
@@ -170,6 +170,16 @@ SnapshotRegistry(sys.argv[1]).register_snapshot(database_path=sys.argv[2], name=
                             self.assertEqual(batch.structured_content['snapshot_id'], version)
                             self.assertEqual(batch.structured_content['resources'][0]['display_name'], version)
                             self.assertTrue(batch.structured_content['items'][0]['transition']['potential_flow'])
+                        pair = {'snapshot_id': 'stable', 'other_snapshot_id': 'daily'}
+                        self.assertTrue(tools['compare_snapshots'].annotations.read_only_hint)
+                        comparison = await session.call_tool('compare_snapshots', dict(pair, output_id='b'))
+                        self.assertFalse(comparison.is_error, comparison.content)
+                        self.assertEqual(comparison.structured_content['status'], 'equal')
+                        path = await session.call_tool('compare_snapshots', dict(pair,
+                            process_ids=['p'], path_resource_ids=['a', 'b']))
+                        self.assertEqual(path.structured_content['steps'][0]['other_process_ids'], ['p'])
+                        source = await session.call_tool('inspect_process_source', {'snapshot_id': 'daily', 'id': 'p'})
+                        self.assertEqual(source.structured_content['registration']['status'], 'not_captured')
                         saved = await session.call_tool('save_boundary_profile',
                             {'snapshot_id': 'stable', 'profile_id': 'test', 'name': 'Test', 'base_resource_ids': ['a']})
                         self.assertFalse(saved.is_error, saved.content)

@@ -28,6 +28,12 @@ Pass one path's `process_ids` as `ids` and its `resource_ids` as
 choices and outputs for each step. Request `detail="diagnostic"` on the batch
 for source evidence, or `view="compact"` on the trace for graph context.
 
+For an empty trace, check `diagnostics` for conflicting filters and sample
+recipes. Use `inspect_process_source` to identify implementation classes,
+captured registration evidence and dynamic output decisions. In registry
+mode, `compare_snapshots` checks a path or one output's producers against
+another capture even when local IDs have changed.
+
 Run `python python/scripts/benchmark_mcp_traces.py DATABASE REPORT.json` against
 a prepared GTNH index to compare 30 pairs of compact and overview responses
 over local MCP stdio. The report measures minified structured JSON bytes and

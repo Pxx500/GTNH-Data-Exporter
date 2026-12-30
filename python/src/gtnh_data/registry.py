@@ -59,6 +59,14 @@ class SnapshotRegistry:
                 self._datasets[snapshot_id] = dataset
             return self._datasets[snapshot_id]
 
+    def compare_snapshots(self, *, snapshot_id, other_snapshot_id, output_id=None, process_ids=None,
+                          path_resource_ids=None, limit=10):
+        """Follow one output or dependency path across two independently indexed captures."""
+        from .snapshot_comparison import compare
+        if snapshot_id == other_snapshot_id:
+            raise DatasetError('Choose two different snapshot IDs')
+        return compare(self.get(snapshot_id), self.get(other_snapshot_id), output_id, process_ids, path_resource_ids, limit)
+
     @staticmethod
     def _backup(source, destination):
         with closing(sqlite3.connect(f'{source.as_uri()}?mode=ro', uri=True)) as reader:

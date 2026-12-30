@@ -99,6 +99,7 @@ OPERATIONS = {
     "get_resource": ('Read one exact canonical resource with typed identity, material facts and provenance. Use the selected ID, not a display name', _schema({"id": STRING}, ("id",))),
     "find_processes": ('Find recipes using input_id or producing output_id, optionally exact family and small pages. Both IDs require both filters. Default matched input mode evaluates captured predicates and reports matching_complete/unresolved_matches. Declared mode requires input_id and finds only literal captured resource references in input choices or conditions.native_inputs choices, without group, wildcard or NBT expansion. It reports input_lookup instead of matching counters. Raw recipes remain unchanged. No profile scope argument', _schema({"input_id": OPTIONAL_STRING, "output_id": OPTIONAL_STRING, "family": OPTIONAL_STRING,
         "input_mode": {"enum": ["matched", "declared"], "default": "matched"}, **PAGING})),
+    "inspect_process_source": ('Trace one recipe to captured native classes, registry or handler evidence and source search hints. Check dynamic output and NBT evidence. A handler or recipe implementation does not prove a registration site', _schema({"id": STRING}, ("id",))),
     "get_process": ('Read one complete captured recipe: AND input slots, OR choices, presence, all outputs/chances, conditions and provenance. Use before selecting accounting inputs or a benchmark', _schema({"id": STRING}, ("id",))),
     "get_processes": ('Inspect 1 to 50 unique process IDs in order with tiers and literal resource identities. Pass a trace path as ids=process_ids, path_resource_ids=resource_ids for exact matching slot, choice and output indices. Use detail=diagnostic for provenance', _schema({
         "ids": {**IDS, "minItems": 1, "maxItems": 50, "uniqueItems": True},
@@ -139,6 +140,12 @@ def create_server(dataset: Dataset | SnapshotRegistry) -> Server:
             (*schema['required'], 'snapshot_id')))
             for name, (description, schema) in operations.items()}
         operations.update({
+            'compare_snapshots': ('Compare captured producer declarations for one output_id OR check a trace path using process_ids and path_resource_ids. All local IDs belong to snapshot_id. Matches in other_snapshot_id use exact typed identities. Check limits and ambiguous candidates before inferring changes', _schema({
+                'snapshot_id': STRING, 'other_snapshot_id': STRING, 'output_id': STRING,
+                'process_ids': {**IDS, 'minItems': 1, 'maxItems': 20},
+                'path_resource_ids': {**IDS, 'minItems': 2, 'maxItems': 21},
+                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 50, 'default': 10}},
+                ('snapshot_id', 'other_snapshot_id'))),
             'list_snapshots': ('List registered captures, names, pack information, dates and immutable snapshot IDs. Choose one before resolving resources', _schema()),
             'register_snapshot': ('Add an owned copy of an imported SQLite snapshot and its compatible prepared flow index. The path is on the server computer. Existing IDs cannot be overwritten. Profiles are not copied. Import raw dumps with the CLI first. Registration may take longer than a query',
                 _schema({'database_path': STRING, 'name': STRING}, ('database_path', 'name'))),
@@ -182,7 +189,7 @@ def create_server(dataset: Dataset | SnapshotRegistry) -> Server:
             if detail not in DETAILS:
                 raise DatasetError('detail must be default, extended or diagnostic')
             selected = dataset
-            if registry is not None and params.name not in ('list_snapshots', 'register_snapshot'):
+            if registry is not None and params.name in OPERATIONS:
                 selected = await anyio.to_thread.run_sync(registry.get, arguments.pop('snapshot_id', None))
             result = await anyio.to_thread.run_sync(partial(getattr(selected, params.name), **arguments))
             result = present(params.name, result, detail)

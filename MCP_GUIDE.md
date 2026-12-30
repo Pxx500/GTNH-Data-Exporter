@@ -16,3 +16,8 @@ With `mcp --registry`, call `list_snapshots` first and include the selected
 `snapshot_id` in every dataset query, including trace-job operations. Agents
 can add imported indexes through `register_snapshot` without replacing other
 captures or restarting the MCP. See the [registry setup](README.md#several-pack-versions-in-one-mcp).
+
+Use `compare_snapshots` in registry mode to check an output or a path against
+another capture. Supply IDs from the first snapshot only. For empty traces,
+inspect `diagnostics` and follow sample process IDs with `inspect_process_source`
+to locate native classes, captured registration traces and NBT decisions.
