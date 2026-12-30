@@ -34,7 +34,7 @@ def create_app(dataset: Dataset, ui_dist: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/status")
     def status():
-        return dataset.status()
+        return JSONResponse(dataset.status())
 
     @app.get('/api/flow-index')
     def flow_index():
@@ -44,21 +44,25 @@ def create_app(dataset: Dataset, ui_dist: str | Path | None = None) -> FastAPI:
     def rebuild_flow_index():
         return dataset.rebuild_flow_index()
 
+    # Catalog reads already return JSON data. Encode in the endpoint worker
+    # instead of recursively rebuilding every nested record on the event loop.
     @app.get("/api/resources")
     def resources(q: str = "", kind: str | None = None, offset: int = 0, limit: int = 50, profile_id: str | None = None, scope: str | None = None):
         try:
             decoded_scope = None if scope is None else json.loads(scope)
         except json.JSONDecodeError as error:
             raise DatasetError('scope must be a JSON object') from error
-        return dataset.find_resources(q=q, kind=kind, offset=offset, limit=limit, profile_id=profile_id, scope=decoded_scope)
+        page = dataset.find_resources(q=q, kind=kind, offset=offset, limit=limit,
+                                      profile_id=profile_id, scope=decoded_scope)
+        return JSONResponse(page)
 
     @app.get('/api/resource-groups')
     def resource_groups(q: str = '', offset: int = 0, limit: int = 20):
-        return dataset.find_resource_groups(q=q, offset=offset, limit=limit)
+        return JSONResponse(dataset.find_resource_groups(q=q, offset=offset, limit=limit))
 
     @app.get('/api/scope-catalog')
     def scope_catalog():
-        return dataset.get_scope_catalog()
+        return JSONResponse(dataset.get_scope_catalog())
 
     @app.get('/api/boundary-profiles')
     def boundary_profiles():
@@ -90,33 +94,34 @@ def create_app(dataset: Dataset, ui_dist: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/resources/{id:path}")
     def resource(id: str):
-        return dataset.get_resource(id)
+        return JSONResponse(dataset.get_resource(id))
 
     @app.get("/api/processes")
     def processes(input_id: str | None = None, output_id: str | None = None, family: str | None = None,
                   input_mode: str = "matched", offset: int = 0, limit: int = 50):
-        return dataset.find_processes(input_id=input_id, output_id=output_id, family=family,
+        page = dataset.find_processes(input_id=input_id, output_id=output_id, family=family,
                                       input_mode=input_mode, offset=offset, limit=limit)
+        return JSONResponse(page)
 
     @app.get("/api/processes/{id:path}")
     def process(id: str):
-        return dataset.get_process(id)
+        return JSONResponse(dataset.get_process(id))
 
     @app.get("/api/groups/{id:path}")
     def group(id: str):
-        return dataset.get_group(id)
+        return JSONResponse(dataset.get_group(id))
 
     @app.get("/api/sources")
     def sources(resource_id: str | None = None, environment_id: str | None = None, offset: int = 0, limit: int = 50):
-        return dataset.find_sources(resource_id=resource_id, environment_id=environment_id, offset=offset, limit=limit)
+        return JSONResponse(dataset.find_sources(resource_id=resource_id, environment_id=environment_id, offset=offset, limit=limit))
 
     @app.get("/api/sources/{id:path}")
     def source(id: str):
-        return dataset.get_source(id)
+        return JSONResponse(dataset.get_source(id))
 
     @app.get("/api/environments")
     def environments(q: str = "", offset: int = 0, limit: int = 50):
-        return dataset.find_environments(q=q, offset=offset, limit=limit)
+        return JSONResponse(dataset.find_environments(q=q, offset=offset, limit=limit))
 
     @app.get("/api/trace")
     def trace(start_id: str, target_id: str, max_depth: int = TRACE_DEFAULTS['max_depth'],

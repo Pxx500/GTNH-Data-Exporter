@@ -4,6 +4,7 @@ import unittest
 from contextlib import closing
 from itertools import product
 from pathlib import Path
+from unittest.mock import patch
 
 from gtnh_data import Dataset
 from gtnh_data.resource_search import ResourceSearch, _one_edit
@@ -70,6 +71,57 @@ class ResourceSearchTests(unittest.TestCase):
                 self.assertEqual((empty['items'], empty['total']), ([], 4))
         fluid = self.dataset.find_resources(kind='fluid', scope=scope, include_acquisition=False)
         self.assertEqual([row['id'] for row in fluid['items']], ['fluid'])
+
+    def test_adjacent_pages_reuse_ranked_ids_but_not_mutable_payloads(self):
+        search = self.dataset._cache.resources
+        with patch.object(search, '_select', wraps=search._select) as select:
+            first = self.dataset.find_resources(q='Iron', limit=1, include_acquisition=False)
+            first['items'][0]['display_name'] = 'edited'
+            second = self.dataset.find_resources(q=' IRON ', offset=1, limit=2)
+            both = self.dataset.find_resources(q='iron', limit=3)
+            self.assertEqual(second['items'], both['items'][1:])
+            self.assertNotEqual(both['items'][0]['display_name'], 'edited')
+            self.assertEqual(select.call_count, 1)
+            only_fluid = self.dataset.find_resources(q='Iron', kind='fluid')
+            self.assertEqual([r['id'] for r in only_fluid['items']], ['fluid'])
+            excluded = self.dataset.find_resources(q='Iron', scope={'excluded_resource_ids': ['fluid']})
+            self.assertEqual(excluded['total'], first['total'] - 1)
+            self.assertEqual(select.call_count, 3)
+
+    def test_window_boundaries_eviction_and_cache_reset(self):
+        def page(q='iron', **kwargs):
+            return self.dataset.find_resources(q=q, include_acquisition=False, **kwargs)
+
+        reference = page()
+        self.dataset._discard_query_cache()
+        with patch('gtnh_data.resource_search._WINDOW_SIZE', 3), patch('gtnh_data.resource_search._MAX_WINDOWS', 2):
+            first = page(limit=2)
+            self.assertEqual(first['items'], reference['items'][:2])
+            self.assertEqual(page(offset=2, limit=2)['items'], reference['items'][2:4])
+            self.assertEqual(page(offset=1, limit=3)['items'], reference['items'][1:4])
+            self.assertEqual(page(offset=reference['total'])['items'], [])
+            page('plasma', limit=2)
+            page('noise', limit=2)
+            self.assertEqual(len(self.dataset._cache.resources._windows), 2)
+            self.assertEqual(page(limit=2), first)
+        self.dataset._discard_query_cache()
+        self.assertEqual(page(), reference)
+
+    def test_indexed_and_catalog_ranks_preserve_the_same_order(self):
+        selective = self.dataset.find_resources(q='Iron', include_acquisition=False)
+        self.dataset._discard_query_cache()
+        with patch('gtnh_data.resource_search._MAX_SELECTIVE_RANKS', 1):
+            catalog = self.dataset.find_resources(q='Iron', include_acquisition=False)
+        self.assertEqual(selective, catalog)
+
+    def test_profile_edits_change_membership_even_on_a_warm_search(self):
+        profile = self.dataset.save_boundary_profile('scope', name='Scope', base_resource_ids=[])
+        before = self.dataset.find_resources(q='Iron', profile_id='scope')
+        self.dataset.save_boundary_profile('scope', name='Scope', base_resource_ids=[],
+            expected_revision=profile['item']['revision'], scope={'excluded_resource_ids': ['z-exact']})
+        after = self.dataset.find_resources(q='Iron', profile_id='scope')
+        self.assertEqual(after['total'], before['total'] - 1)
+        self.assertNotIn('z-exact', [r['id'] for r in after['items']])
 
     def test_tolerant_autocomplete_preserves_ranked_pagination_and_variants(self):
         expected = {"a-broad", "z-exact", "z-variant", "registry-only", "resource:iron-plate"}

@@ -259,31 +259,35 @@ class Dataset:
         from .acquisition import summarize_acquisition
         ids = [item['id'] for item in page['items']]
         scope_key = _json({key: sorted(set(values)) for key, values in (scope or {}).items() if values})
-        facts = {}
+        cached = {}
         cache = self._cache
         with cache.acquisition_lock:
             for id in ids:
                 key = (scope_key, id)
                 if key in cache.acquisition:
                     cache.acquisition.move_to_end(key)
-                    facts[id] = cache.acquisition[key]
+                    cached[id] = cache.acquisition[key]
+        # Cache serialized evidence so callers receive independent nested
+        # records without retaining and deep-copying thousands of containers.
+        facts = {rid: json.loads(data) for rid, data in cached.items()}
         missing = [id for id in ids if id not in facts]
         if missing:
             excluded = self._excluded_resources(connection, scoped_clause, scoped_values)
             analysis = summarize_acquisition(connection, missing, snapshot_id=self.snapshot_id,
                 excluded_resources=excluded, excluded_families=set((scope or {}).get('excluded_family_ids', [])))
             facts.update(analysis['resources'])
+            encoded = {rid: json.dumps(fact, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()
+                       for rid, fact in analysis['resources'].items()
+                       if not fact['provenance']['initial_processing']['limit_reasons']}
             with cache.acquisition_lock:
-                for id in missing:
-                    fact = facts[id]
-                    if not fact['provenance']['initial_processing']['limit_reasons']:
-                        key = (scope_key, id)
-                        cache.acquisition[key] = fact
-                        cache.acquisition.move_to_end(key)
+                for rid, data in encoded.items():
+                    key = (scope_key, rid)
+                    cache.acquisition[key] = data
+                    cache.acquisition.move_to_end(key)
                 while len(cache.acquisition) > 1024:
                     cache.acquisition.popitem(last=False)
         for item in page['items']:
-            item['acquisition_analysis'] = deepcopy(facts[item['id']])
+            item['acquisition_analysis'] = facts[item['id']]
         return page
 
     def _profile_scope(self, scope, profile_id):

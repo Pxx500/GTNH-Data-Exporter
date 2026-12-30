@@ -72,6 +72,8 @@ class AcquisitionTests(unittest.TestCase):
         dataset = self.dataset(resources=rows, groups=groups)
         with dataset._connect() as conn:
             ranks = unification_ranks(conn)
+            self.assertEqual(unification_ranks(conn, ['other', 'alias', 'wild', 'alias']), {'other': 2, 'alias': 3})
+            self.assertEqual(unification_ranks(conn, []), {})
             facts = unification_preferences(conn, [row['id'] for row in rows])
             self.assertEqual(facts, unification_preferences(conn))
         self.assertEqual(ranks, {rid: acquisition_rank(fact) for rid, fact in facts.items()})

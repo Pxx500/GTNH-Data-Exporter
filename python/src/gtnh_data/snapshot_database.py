@@ -95,6 +95,7 @@ def _create_schema(connection):
 def _create_lookup_indexes(connection):
     # Build secondary indexes once after the bulk load, within the staging transaction
     for statement in (
+        "CREATE INDEX resource_kind_id ON resources(kind,id)",
         "CREATE INDEX resource_identity ON resources(kind,registry_name,metadata,nbt)",
         "CREATE INDEX member_resource ON members(resource_id,group_id)",
         "CREATE INDEX input_resource ON inputs(resource_id,process_id)",

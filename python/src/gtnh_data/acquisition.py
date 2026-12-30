@@ -15,10 +15,11 @@ def _unification_rows(connection, resource_ids):
             CROSS JOIN members ON members.group_id=groups.id
             CROSS JOIN resources member ON member.id=members.resource_id
         """
-        where, values = '', ()
+        values = ()
     else:
         tables = """
-            resources member
+            json_each(?) requested
+            CROSS JOIN resources member ON member.id=requested.value
             CROSS JOIN members ON members.resource_id=member.id
             CROSS JOIN records groups ON groups.id=members.group_id
             CROSS JOIN resources anchor ON anchor.id=json_extract(groups.payload,'$.name')
@@ -26,14 +27,15 @@ def _unification_rows(connection, resource_ids):
         values = tuple(dict.fromkeys(resource_ids))
         if not values:
             return ()
-        where = ' AND member.id IN (' + ','.join('?' for _ in values) + ')'
+        # Starting from the IDs avoids scanning the entire kind='item' index
+        values = (json.dumps(values),)
     return connection.execute(f"""
         SELECT member.id, anchor.id, groups.id FROM {tables}
         WHERE groups.collection='groups' AND json_extract(groups.payload,'$.kind')='unified'
           AND json_extract(groups.payload,'$.provenance.owner')='GTOreDictUnificator.getNonUnifiedStacks'
           AND member.kind='item' AND anchor.kind='item' AND member.nbt=anchor.nbt
           AND member.metadata IS NOT 32767 AND anchor.metadata IS NOT 32767
-    """ + where, values)
+    """, values)
 
 
 def _unification_status(rid, anchor):
@@ -61,10 +63,10 @@ def unification_preferences(connection, resource_ids=None):
 _RANKS = {'canonical': 0, 'unassociated': 1, 'ambiguous': 2, 'noncanonical_unification_variant': 3}
 
 
-def unification_ranks(connection):
+def unification_ranks(connection, resource_ids=None):
     """Only the secondary sort key is needed for search, not every group's evidence."""
     anchors = {}
-    for rid, anchor, _ in _unification_rows(connection, None):
+    for rid, anchor, _ in _unification_rows(connection, resource_ids):
         if anchors.setdefault(rid, anchor) != anchor:
             anchors[rid] = None
     return {rid: _RANKS[_unification_status(rid, anchor)] for rid, anchor in anchors.items()}
@@ -120,9 +122,9 @@ def _source_evidence(connection, resource_ids, evidence_limit, include_details=F
             json_extract(source.payload,'$.provenance.owner'),
             json_extract(source.payload,'$.parameters.min_amount'),
             json_extract(source.payload,'$.parameters.max_amount'), resource.kind
-            FROM source_outputs links JOIN records source ON source.collection='sources' AND source.id=links.source_id
-            JOIN resources resource ON resource.id=links.resource_id
-            JOIN json_each(source.payload,'$.outputs') output ON json_extract(output.value,'$.resource_id')=links.resource_id
+            FROM source_outputs links CROSS JOIN records source ON source.collection='sources' AND source.id=links.source_id
+            CROSS JOIN resources resource ON resource.id=links.resource_id
+            CROSS JOIN json_each(source.payload,'$.outputs') output ON json_extract(output.value,'$.resource_id')=links.resource_id
             WHERE links.resource_id IN (""" + marks + ') ORDER BY links.resource_id,source.id', batch)
         seen = set()
         for rid, sid, kind, status, semantics, amount, chance, environments, generator, block, material, owner, minimum, maximum, resource_kind in rows:

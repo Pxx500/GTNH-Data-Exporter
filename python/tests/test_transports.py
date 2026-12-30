@@ -251,6 +251,22 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertEqual(json.loads(error_output.getvalue()), {"error": "Unknown sources ID: missing"})
 
+    def test_http_catalog_preserves_nested_records_and_pagination(self):
+        cases = [
+            ('/api/resources?q=Iron&limit=1', self.dataset.find_resources(q='Iron', limit=1)),
+            ('/api/processes?input_id=a', self.dataset.find_processes(input_id='a')),
+            ('/api/sources?resource_id=b', self.dataset.find_sources(resource_id='b')),
+            ('/api/resources/a', self.dataset.get_resource('a')),
+            ('/api/processes/convert', self.dataset.get_process('convert')),
+        ]
+        with TestClient(create_app(self.dataset)) as client:
+            for path, expected in cases:
+                with self.subTest(path=path):
+                    response = client.get(path)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.headers['content-type'], 'application/json')
+                    self.assertEqual(response.json(), expected)
+
     def test_resource_acquisition_results_are_independent_across_repeated_searches(self):
         first = self.dataset.find_resources(q='Iron', limit=8)
         expected = json.loads(json.dumps(first))
