@@ -772,6 +772,27 @@ class FlowIndexTests(unittest.TestCase):
             self.assertEqual(disconnected['route']['status'], 'not_found')
             self.assertEqual(disconnected['limit_reasons'], [])
 
+    def test_cached_resource_depths_distinguish_disconnected_and_too_deep_inputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rows = [resource(rid) for rid in ('start', 'middle', 'other', 'target')]
+            recipes = [process('begin', [slot(choice('start'))], ['middle']),
+                       process('finish', [slot(choice('middle'))], ['target']),
+                       process('unreachable', [slot(choice('other'))], ['target'])]
+            data = Dataset.import_snapshot(snapshot(root / 'capture', resources=rows, processes=recipes),
+                                           root / 'index.sqlite')
+            args = dict(start_id='start', target_id='target', path_selection='material')
+            self.assertEqual(data.trace_processes(**args, max_depth=1)['limit_reasons'], ['depth'])
+            result = data.trace_processes(**args, max_depth=2)
+            self.assertTrue(result['search']['distance_cache_hit'])
+            self.assertEqual(result['route']['process_ids'], ['begin', 'finish'])
+            self.assertEqual(len(data._cache.distances[1]), len(rows))
+            blocked = data.trace_processes(**args, excluded_resource_ids=['middle'],
+                                           required_resource_ids=['other'], max_depth=2)
+            self.assertFalse(blocked['search']['distance_cache_hit'])
+            self.assertEqual(blocked['limit_reasons'], [])
+            self.assertEqual(blocked['route']['status'], 'not_found')
+
     def test_same_resource_has_no_recipe_branch_explanation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -760,6 +760,27 @@ class DatasetTests(unittest.TestCase):
         data._discard_query_cache()
         self.assertEqual(first, data.find_processes(input_id='a'))
 
+    def test_catalog_counts_each_dynamic_or_unsupported_process_once(self):
+        missing = slot(choice('feed', 'native_unknown'), choice('feed', 'unified'))
+        recipes = [
+            process('both', [missing, missing], ['out'],
+                    conditions={'dynamic_inputs': 'named', 'dynamic_output': 'unresolved'}),
+            process('slots', [missing, missing], ['out']),
+            process('dynamic', [], ['out'], conditions={'dynamic_inputs': 'named'}),
+            process('output', [], ['out'], conditions={'dynamic_output': 'unresolved'}),
+            process('blank', [], ['out'], conditions={'dynamic_inputs': '  '}),
+        ]
+        rows = [resource('feed'), resource('out')]
+        for name, records, inputs, outputs in [('mixed', recipes, 3, 2), ('empty', [], 0, 0)]:
+            with self.subTest(name=name):
+                data = Dataset.import_snapshot(snapshot(self.root / name, resources=rows, processes=records),
+                                               self.root / (name + '.sqlite'))
+                with data._connect() as connection:
+                    self.assertEqual(data._cache.ingredients.counts(connection),
+                                     {'unresolved_inputs': inputs, 'unresolved_outputs': outputs})
+                for scope in ({}, {'output_id': 'out'}, {'family': 'assembler'}):
+                    self.assertEqual(data.find_processes(input_id='feed', **scope)['unresolved_matches'], inputs)
+
     def test_declared_input_lookup_finds_anchors_without_claiming_native_matches(self):
         declared = process('declared', [], ['product'], executable=None,
             conditions={'native_inputs': [slot(choice('feed', 'native_unknown'))],

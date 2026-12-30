@@ -368,6 +368,9 @@ def _source_distances(dataset, connection, start_id, tier_filter, excluded, sear
                     queue.append(dest)
                 else:
                     queue.appendleft(dest)
+    # Only the resource prefix is used after traversal. Do not retain distances
+    # for the intermediate match and process nodes in the snapshot cache.
+    distances = distances[:len(nodes)]
     cache.distances = cache_key, distances, nodes
     return distances, nodes, work, False
 
@@ -568,6 +571,8 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
         return route, paths, search, [], [], branches
     with closing(sqlite3.connect(f'{index_path(dataset).as_uri()}?mode=ro', uri=True)) as connection:
         handle._connection = connection
+        # Keep prepared lookups in one read transaction throughout the search
+        connection.execute("BEGIN")
         if not dataset._terminal_endpoints_allowed(connection, start_id, target_id, terminal_categories, search, reasons, prepared=True):
             search['truncated'] = bool(reasons)
             if reasons:
@@ -578,9 +583,13 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
         search.update(distance_work=distance_work, distance_seconds=handle._clock() - before, distance_cache_hit=reused)
         examined, reverse, checked_tiers = set(), {}, set()
         handle._examined = examined
-        connection.execute('CREATE TEMP TABLE distance(resource_id TEXT PRIMARY KEY,depth INTEGER)')
-        connection.executemany('INSERT INTO distance VALUES(?,?)',
-                               ((rid, distances[node]) for rid, node in nodes.items() if distances[node] != 0xffffffff))
+        # The connection belongs to this search. Probe only candidate inputs
+        # instead of copying every reachable resource into a temporary table.
+        def source_depth(rid):
+            depth = distances[nodes[rid]]
+            return None if depth == 0xffffffff else depth
+
+        connection.create_function('source_depth', 1, source_depth, deterministic=True)
 
         def allowed(pid, tier, tier_status):
             if not tier_filter['active'] or tier_status == 'not_applicable':
@@ -602,12 +611,11 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                 search['prepared_lookup_hits'] += 1
                 return cached
             entries = []
-            rows = connection.execute('''SELECT DISTINCT o.process_id,i.slot,m.resource_id,o.position,p.tier,p.tier_status,d.depth
+            rows = connection.execute('''SELECT DISTINCT o.process_id,i.slot,m.resource_id,o.position,p.tier,p.tier_status
                 FROM outputs o JOIN processes p ON p.id=o.process_id
                 JOIN inputs i ON i.process_id=o.process_id JOIN matches m ON m.match_id=i.match_id
-                JOIN distance d ON d.resource_id=m.resource_id
-                WHERE o.resource_id=? AND d.depth<? ORDER BY o.process_id,i.slot,m.resource_id''', (rid, remaining))
-            for pid, si, input_id, position, tier, tier_status, distance in rows:
+                WHERE o.resource_id=? AND source_depth(m.resource_id)<? ORDER BY o.process_id,i.slot,m.resource_id''', (rid, remaining))
+            for pid, si, input_id, position, tier, tier_status in rows:
                 if pid not in examined:
                     if len(examined) >= search['limit']:
                         reasons.add('search_process_limit')
@@ -629,7 +637,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                     if 'search_work_limit' in reasons:
                         break
                     continue
-                entries.append((pid, si, input_id, position, distance))
+                entries.append((pid, si, input_id, position, distances[nodes[input_id]]))
             reverse[rid] = Predecessors(remaining, entries)
             return reverse[rid]
 
@@ -742,8 +750,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                 rows = connection.execute('''SELECT DISTINCT o.process_id,p.tier,p.tier_status,m.resource_id
                     FROM outputs o JOIN processes p ON p.id=o.process_id
                     JOIN inputs i ON i.process_id=o.process_id JOIN matches m ON m.match_id=i.match_id
-                    JOIN distance d ON d.resource_id=m.resource_id
-                    WHERE o.resource_id=? AND d.depth>=?''', (rid, remaining))
+                    WHERE o.resource_id=? AND source_depth(m.resource_id)>=?''', (rid, remaining))
                 if any(input_id not in excluded and allowed(pid, tier, tier_status)
                        for pid, tier, tier_status, input_id in rows):
                     reasons.add('depth')

@@ -6,13 +6,26 @@ from fractions import Fraction
 from .artifacts import DatasetError
 
 
-UNRESOLVED_INPUT = """(
-    (json_type(payload,'$.conditions.dynamic_inputs')='text'
-     AND length(trim(json_extract(payload,'$.conditions.dynamic_inputs')))>0) OR
-    EXISTS (SELECT 1 FROM inputs WHERE inputs.process_id=records.id
-            AND (mode='native_unknown' OR (mode='unified' AND group_id IS NULL)))
-)"""
+_DYNAMIC_INPUT = """(json_type(payload,'$.conditions.dynamic_inputs')='text'
+    AND length(trim(json_extract(payload,'$.conditions.dynamic_inputs')))>0)"""
+_UNRESOLVED_SLOT = "(mode='native_unknown' OR (mode='unified' AND group_id IS NULL))"
+UNRESOLVED_INPUT = f"""({_DYNAMIC_INPUT} OR EXISTS (
+    SELECT 1 FROM inputs WHERE inputs.process_id=records.id AND {_UNRESOLVED_SLOT}
+))"""
 UNRESOLVED_OUTPUT = "json_extract(payload,'$.conditions.dynamic_output')='unresolved'"
+
+# Keep the indexed expressions identical to the aggregate query, including
+# missing JSON keys (NULL) which contribute zero to either count.
+_INPUT_FLAG = f"CASE WHEN {_DYNAMIC_INPUT} THEN 1 ELSE 0 END"
+_OUTPUT_FLAG = f"CASE WHEN {UNRESOLVED_OUTPUT} THEN 1 ELSE 0 END"
+_DYNAMIC_PROCESSES = f"collection='processes' AND ({_DYNAMIC_INPUT} OR {UNRESOLVED_OUTPUT})"
+
+
+def create_ingredient_indexes(connection):
+    connection.execute("CREATE INDEX input_wildcard ON inputs(resource_id) WHERE mode='wildcard'")
+    connection.execute(f"CREATE INDEX unresolved_slot ON inputs(process_id) WHERE {_UNRESOLVED_SLOT}")
+    connection.execute(f"""CREATE INDEX dynamic_process ON records(collection, {_INPUT_FLAG}, {_OUTPUT_FLAG})
+        WHERE {_DYNAMIC_PROCESSES}""")
 
 
 def has_unresolved_input(connection, process_id):
@@ -135,10 +148,15 @@ class IngredientLookup:
         # The catalog predicate accepts more dynamic input markers than the
         # prepared material index. Keep these totals local to this snapshot.
         if self._counts is None:
+            # Count dynamic markers from the sparse index. Add each recipe with
+            # unsupported slots once, excluding those already counted as dynamic.
             inputs, outputs = connection.execute(f"""
-                SELECT COUNT(*) FILTER (WHERE {UNRESOLVED_INPUT}),
-                       COUNT(*) FILTER (WHERE {UNRESOLVED_OUTPUT})
-                FROM records WHERE collection='processes'
+                SELECT COALESCE(SUM({_INPUT_FLAG}), 0) + (
+                    SELECT COUNT(*) FROM records WHERE collection='processes'
+                    AND id IN (SELECT process_id FROM inputs WHERE {_UNRESOLVED_SLOT})
+                    AND {_INPUT_FLAG}=0
+                ), COALESCE(SUM({_OUTPUT_FLAG}), 0)
+                FROM records WHERE {_DYNAMIC_PROCESSES}
             """).fetchone()
             self._counts = {'unresolved_inputs': inputs, 'unresolved_outputs': outputs}
         return self._counts

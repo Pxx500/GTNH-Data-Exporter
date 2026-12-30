@@ -3,8 +3,10 @@
 import re
 import threading
 import unicodedata
-from collections import OrderedDict
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict, defaultdict
 from functools import lru_cache
+from operator import itemgetter
 
 from .acquisition import acquisition_rank, unification_ranks
 
@@ -23,13 +25,6 @@ def _search_words(value):
     return tuple(re.findall(r"[^\W_]+", _search_text(value)))
 
 
-def _anchors(word, length):
-    # With one insertion, deletion, substitution or adjacent swap, at least
-    # one end survives. Leave a middle character between the two anchors.
-    width = (length - 1) // 2
-    return (length, word[:width]), (length, word[-width:])
-
-
 def _one_edit(left, right):
     if abs(len(left) - len(right)) > 1:
         return False
@@ -44,13 +39,21 @@ def _one_edit(left, right):
 
 def _vocabulary(connection):
     connection.execute("CREATE VIRTUAL TABLE temp.resource_terms USING fts5vocab(main,search,row)")
-    vocabulary = {}
+    by_length = defaultdict(list)
     # Most terms are numeric snapshot IDs. Keep them out of Python while
     # retaining the Unicode isalpha check for the actual typo vocabulary.
     for word, in connection.execute("SELECT term FROM temp.resource_terms WHERE term NOT GLOB '*[0-9]*'"):
         if 3 <= len(word) <= 64 and word.isalpha():
-            for key in set(_anchors(word, len(word))):
-                vocabulary.setdefault(key, []).append(word)
+            by_length[len(word)].append(word)
+
+    # A single edit (including a transposition) leaves at least one end
+    # intact. Keep two sorted references per word instead of a list and a
+    # dictionary key for every distinct prefix and suffix.
+    vocabulary = {}
+    for length, words in by_length.items():
+        width = (length - 1) // 2
+        ends = itemgetter(slice(width)), itemgetter(slice(-width, None))
+        vocabulary[length] = [(key, sorted(words, key=key)) for key in ends]
     return vocabulary
 
 
@@ -88,8 +91,11 @@ class ResourceSearch:
                 self._vocabulary = _vocabulary(connection)
         matches = {token}
         for length in range(max(3, len(token) - 1), min(64, len(token) + 1) + 1):
-            for key in _anchors(token, length):
-                matches.update(word for word in self._vocabulary.get(key, ()) if _one_edit(token, word))
+            for key, words in self._vocabulary.get(length, ()):
+                anchor = key(token)
+                first = bisect_left(words, anchor, key=key)
+                last = bisect_right(words, anchor, lo=first, key=key)
+                matches.update(word for word in words[first:last] if _one_edit(token, word))
         return matches
 
     def page_ids(self, connection, q, kind, clause, parameters, limit, offset):
