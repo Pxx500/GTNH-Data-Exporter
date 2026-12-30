@@ -127,6 +127,33 @@ class NetworkTests(unittest.TestCase):
         self.assertFalse(result["search"]["complete"])
         self.assertIn("solve_limit", result["search"]["limit_reasons"])
 
+    def test_primary_probe_cannot_count_consumption_by_destroying_the_target(self):
+        records = [variant("source", [slot("G", 1)], [("T", 1), ("F", 2)], 1),
+                   variant("sink", [slot("T", 1), slot("F", 1)], [("waste", 1)], 1)]
+        result = solve_network(records, target_id="T", allowed_feed_ids={"F", "G"}, primary_feed_id="F")
+        self.assertEqual(result["status"], "infeasible")
+        self.assertTrue(result["search"]["complete"])
+        self.assertEqual(result["search"]["solves"], 2)
+
+    def test_primary_probe_scales_a_fractional_target_and_checks_the_dual_bound(self):
+        payload = {"constraints": [], "target": ["1", "3"], "amount": "2/7",
+                   "costs": ["1", "6"], "primary": ["0", "-2"], "max_solutions": 1, "max_solves": 2}
+        output = io.StringIO()
+        with patch("gtnh_data.network_solver._fixed_consumption") as fixed, redirect_stdout(output):
+            _solver_main(payload)
+        fixed.assert_not_called()
+        messages = [json.loads(line) for line in output.getvalue().splitlines()]
+        solution, = [m for m in messages if m["type"] == "solution"]
+        self.assertEqual(solution["runs"], ["0", "2/21"])
+        self.assertEqual(solution["objective"], "4/7")
+        output = io.StringIO()
+        with patch("gtnh_data.network_solver._unit_optimum", side_effect=[
+                ([Fraction(1), 0], [1]), ([0, 0], [0, 0])]), redirect_stdout(output):
+            _solver_main(payload)
+        summary = json.loads(output.getvalue().splitlines()[-1])
+        self.assertIn("solver_invalid_candidate", summary["limit_reasons"])
+        self.assertFalse(summary["complete"])
+
     def test_primary_feasibility_preserves_arbitrarily_small_exact_consumption(self):
         records = [variant("f", [slot("F", Fraction(1, 10**12))], [("T", 1)], 2),
                    variant("g", [slot("G", 1)], [("T", 1)], 1)]

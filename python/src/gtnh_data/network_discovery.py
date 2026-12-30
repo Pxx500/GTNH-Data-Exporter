@@ -116,11 +116,20 @@ class _ProducerOrder:
         rows = sorted(self._candidates(connection, rid), key=priority)
         leading = [r.pid for r in rows if r.pid in self.preferred]
         if rows and rid != self.target:
-            # Give a low-input source of coproducts and a simple conversion
-            # one turn each before a long tail of similar producers.
+            # The first declaration can be a non-executable view. Keep a direct
+            # conversion from a known producer or within the feed neighborhood
+            # ahead of unrelated disassembly with many outputs.
+            leading.append(rows[0].pid)
+            if not rows[0].consumed:
+                for row in rows:
+                    if row.consumed != 1 or row.outputs != 1:
+                        continue
+                    if row.best == _PRODUCED or (rid in self.distances and row.best < _PRODUCED):
+                        leading.append(row.pid)
+                        break
             broad = min(rows, key=lambda r: (max(r.consumed, 1), -r.outputs, r.slots, r.pid))
             simple = min(rows, key=lambda r: (r.consumed, r.outputs, r.best, r.slots, r.pid))
-            leading.extend((rows[0].pid, broad.pid, simple.pid))
+            leading.extend((broad.pid, simple.pid))
         return iter(dict.fromkeys(leading + [row.pid for row in rows]))
 
 

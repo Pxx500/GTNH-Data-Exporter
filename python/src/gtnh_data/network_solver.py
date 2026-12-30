@@ -17,29 +17,31 @@ def _eliminate(row, pivot, entering):
                 row.pop(index, None)
 
 
-def _unit_optimum(rows, costs, target, excluded):
-    """Maximize target per unit cost from the feasible all-zero network.
+def _unit_optimum(rows, budget_row, objective_row, excluded):
+    """Maximize a linear objective with one unit budget and homogeneous balances.
 
     Each row stores basic + sum(coefficient * nonbasic) = RHS. The last
-    constraint bounds cost by one. All other right sides are zero, so
+    constraint has a right side of one. All other right sides are zero, so
     the slacks form a feasible basis without a feasibility phase.
     """
     rhs = -1
-    width = len(costs)
+    width = len(budget_row)
     tableau = [{i: a for i, a in row if i not in excluded} for row in rows]
-    budget = {i: cost for i, cost in enumerate(costs) if i not in excluded}
+    budget = {i: a for i, a in enumerate(budget_row) if a and i not in excluded}
     budget[rhs] = Fraction(1)
     tableau.append(budget)
     basis = list(range(width, width + len(tableau)))
-    objective = {i: -a for i, a in enumerate(target) if a and i not in excluded}
+    objective = {i: -a for i, a in enumerate(objective_row) if a and i not in excluded}
 
-    # Bland's rule orders recipe variables first, then resource and cost slacks
+    # Bland's rule orders recipe variables first, then resource and budget slacks
     while True:
         entering = min((i for i, a in objective.items() if i != rhs and a < 0), default=None)
         if entering is None:
             break
         leaving = min((j for j, row in enumerate(tableau) if row.get(entering, 0) > 0),
-                      key=lambda j: (tableau[j].get(rhs, 0) / tableau[j][entering], basis[j]))
+                      key=lambda j: (tableau[j].get(rhs, 0) / tableau[j][entering], basis[j]), default=None)
+        if leaving is None:
+            return None
         pivot = tableau[leaving]
         divisor = pivot.pop(entering)
         pivot[basis[leaving]] = Fraction(1)
@@ -59,43 +61,39 @@ def _unit_optimum(rows, costs, target, excluded):
     return runs, prices
 
 
-def _certified_output(rows, costs, target, excluded, runs, prices):
+def _certified_output(rows, budget_row, objective_row, excluded, runs, prices):
     """Check a matching upper bound on the original columns, including zero optima.
 
-    Nonnegative row prices that cover every available target coefficient
-    bound achievable output by the cost-row price alone (all other RHS = 0).
+    Nonnegative row prices that cover every available objective coefficient
+    bound achievable output by the budget price alone (all other RHS = 0).
     """
     if len(prices) != len(rows) + 1 or any(price < 0 for price in prices):
         return None
     bound = prices[-1]
-    cover = [bound * cost for cost in costs]
+    cover = [bound * a for a in budget_row]
     for price, row in zip(prices, rows):
         if price:
             for index, value in row:
                 cover[index] += price * value
-    if any(cover[i] < value for i, value in enumerate(target) if i not in excluded):
+    if any(cover[i] < value for i, value in enumerate(objective_row) if i not in excluded):
         return None
-    if sum(c * x for c, x in zip(costs, runs)) > 1 or sum(a * x for a, x in zip(target, runs)) != bound:
+    if (sum(a * x for a, x in zip(budget_row, runs)) > 1
+            or sum(a * x for a, x in zip(objective_row, runs)) != bound):
         return None
     return bound
 
 
-def _primary_probe(rows, costs, target, amount, primary, excluded, mode):
-    """Fixed-output probes need a feasibility phase, unlike the unit problem."""
+def _fixed_consumption(rows, costs, target, amount, primary, excluded):
+    """Minimize cost at fixed output with at least one unit of net feed consumption."""
     from sympy import SparseMatrix, zeros
     from sympy.solvers.simplex import linprog
 
-    constraints = rows
-    if mode == "primary_unbounded":
-        constraints = [*rows, list(enumerate(primary))]
-    height = max(1, len(constraints))
-    matrix = SparseMatrix(height, len(costs), {(i, j): v for i, row in enumerate(constraints) for j, v in row})
-    rhs = zeros(height, 1)
-    if mode == "primary_unbounded":
-        rhs[-1] = -1
+    constraints = [*rows, list(enumerate(primary))]
+    matrix = SparseMatrix(len(constraints), len(costs), {(i, j): v for i, row in enumerate(constraints) for j, v in row})
+    rhs = zeros(len(constraints), 1)
+    rhs[-1] = -1
     bounds = {i: (0, 0) for i in excluded} or None
-    objective = primary if mode == "primary" else costs
-    optimum, runs = linprog(objective, matrix, rhs, [target], [amount], bounds=bounds)
+    optimum, runs = linprog(costs, matrix, rhs, [target], [amount], bounds=bounds)
     return Fraction(optimum), [Fraction(x) for x in runs]
 
 
@@ -114,42 +112,53 @@ def _solver_main(payload):
         excluded, mode = queue.popleft()
         solves += 1
         emit({"type": "progress", "solve": solves})
-        if mode == "cost":
-            runs, prices = _unit_optimum(rows, costs, target, excluded)
-        else:
+        constraints = rows
+        if mode == "primary_unbounded":
             from sympy.solvers.simplex import InfeasibleLPError, UnboundedLPError
 
             try:
-                optimum, runs = _primary_probe(rows, costs, target, amount, primary, excluded, mode)
+                optimum, runs = _fixed_consumption(rows, costs, target, amount, primary, excluded)
             except InfeasibleLPError:
-                # The verified cost witness already proves fixed-output feasibility
                 limits.add("solver_inconsistent")
                 continue
             except UnboundedLPError:
+                limits.add("solver_unbounded")
+                continue
+            valid = (sum(a * x for a, x in zip(primary, runs)) <= -1
+                     and sum(a * x for a, x in zip(target, runs)) == amount
+                     and sum(a * x for a, x in zip(costs, runs)) == optimum)
+        else:
+            budget, objective = costs, target
+            if mode == "primary":
+                # Maximize net consumption with 0 <= output <= 1. A positive
+                # finite optimum must reach output 1 by scaling. A consuming
+                # ray at zero output can augment the existing cost witness.
+                constraints = [*rows, [(i, -v) for i, v in enumerate(target) if v]]
+                budget, objective = target, [-v for v in primary]
+            candidate = _unit_optimum(constraints, budget, objective, excluded)
+            if candidate is None:
                 if mode == "primary":
-                    # Unbounded consumption implies primary <= -1 is feasible
                     job = (excluded, "primary_unbounded")
                     queued.add(job)
                     queue.appendleft(job)
                 else:
                     limits.add("solver_unbounded")
                 continue
-        valid = (len(runs) == len(costs) and all(v >= 0 for v in runs)
+            runs, prices = candidate
+            optimum = _certified_output(constraints, budget, objective, excluded, runs, prices)
+            valid = optimum is not None
+        valid = (valid and len(runs) == len(costs) and all(v >= 0 for v in runs)
                  and all(runs[i] == 0 for i in excluded)
-                 and all(sum(a * runs[i] for i, a in row) <= 0 for row in rows)
-                 and (mode != "primary_unbounded" or sum(a * x for a, x in zip(primary, runs)) <= -1))
-        if valid and mode == "cost":
-            output = _certified_output(rows, costs, target, excluded, runs, prices)
-            if output == 0:
-                # Any positive output at finite cost could scale to positive unit output
+                 and all(sum(a * runs[i] for i, a in row) <= 0 for row in constraints))
+        if valid and mode != "primary_unbounded":
+            output = sum(a * x for a, x in zip(target, runs))
+            if optimum == 0:
+                if mode == "primary":
+                    emit({"type": "primary_rejected", "solve": solves})
                 continue
-            valid = output is not None
+            valid = output > 0 and (mode == "cost" or output == 1)
             if valid:
                 runs = [x * amount / output for x in runs]
-        elif valid:
-            objective = primary if mode == "primary" else costs
-            valid = (sum(a * x for a, x in zip(target, runs)) == amount
-                     and sum(a * x for a, x in zip(objective, runs)) == optimum)
         if not valid:
             limits.add("solver_invalid_candidate")
             emit({"type": "invalid_candidate", "solve": solves})

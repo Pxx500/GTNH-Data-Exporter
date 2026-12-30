@@ -44,6 +44,40 @@ class NetworkPlanningTests(unittest.TestCase):
         self.assertEqual(scoped['solutions'], [])
         self.assertEqual(scoped['status'], 'incomplete')
 
+    def test_rejected_view_does_not_send_a_feed_conversion_into_disassembly(self):
+        records = [process('finish', [slot(choice('ingot'))], ['plate']),
+                   process('view', [], ['ingot'], executable=False),
+                   process('disassemble', [slot(choice('machine'))], ['ingot', 'waste']),
+                   process('smelt', [slot(choice('dust'))], ['ingot']),
+                   process('crush', [slot(choice('ore'))], ['dust'])]
+        dataset = self.dataset(records, ['ore', 'dust', 'ingot', 'plate', 'machine', 'waste'])
+        plan = dataset.plan_network('plate', allowed_feed_ids=['ore'], max_variants=3, timeout_seconds=30)
+        self.assertEqual([v['process_id'] for v in plan['discovery']['variants']], ['finish', 'smelt', 'crush'])
+        self.assertEqual(plan['solutions'][0]['net_imports'], {'ore': {'numerator': 1, 'denominator': 1}})
+        self.assertFalse(plan['coverage_complete'])
+        self.assertIn('candidate_variant_limit', plan['discovery']['limit_reasons'])
+
+    def test_direct_conversion_can_reuse_a_previously_selected_producer(self):
+        records = [process('finish', [slot(choice('a')), slot(choice('b'))], ['target']),
+                   process('make-a', [slot(choice('x'))], ['a']),
+                   process('view', [], ['b'], executable=False),
+                   process('broad', [slot(choice('machine'))], ['b', 'waste']),
+                   process('convert', [slot(choice('a'))], ['b']),
+                   process('make-x', [slot(choice('feed'))], ['x'])]
+        dataset = self.dataset(records, ['a', 'b', 'target', 'machine', 'waste', 'feed', 'x'])
+        result = dataset.discover_network('target', allowed_feed_ids=['feed'], max_variants=4)
+        self.assertEqual([v['process_id'] for v in result['variants']], ['finish', 'make-a', 'convert', 'make-x'])
+
+    def test_consumable_first_choice_keeps_a_broad_coproduct_alternative(self):
+        records = [process('finish', [slot(choice('part'))], ['target']),
+                   process('first', [slot(choice('feed'))], ['part', 'side']),
+                   process('broad', [slot(choice('machine'))], ['part', 'waste', 'side']),
+                   process('convert', [slot(choice('dust'))], ['part']),
+                   process('crush', [slot(choice('feed'))], ['dust'])]
+        dataset = self.dataset(records, ['target', 'part', 'feed', 'side', 'machine', 'waste', 'dust'])
+        result = dataset.discover_network('target', allowed_feed_ids=['feed'], max_variants=3)
+        self.assertEqual([v['process_id'] for v in result['variants']], ['finish', 'first', 'broad'])
+
     def test_shorter_alternative_reopens_a_depth_limited_dependency(self):
         records = [process('a', [slot(choice('detour'))], ['target']),
                    process('b', [slot(choice('part'))], ['target']),
