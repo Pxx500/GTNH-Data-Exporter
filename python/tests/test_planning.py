@@ -184,6 +184,31 @@ class PlanningTests(unittest.TestCase):
         discovery = dataset.discover_network('target', allowed_feed_ids=['feed'], max_tier=1)
         self.assertEqual({v['process_id'] for v in discovery['variants']}, {'normal'})
 
+    def test_recycling_reserves_fixed_presence_before_scaling_consumption(self):
+        main = process('main', [slot(choice('a')), slot(choice('d'))], ['b', 'c'])
+        main['outputs'][1]['amount'] = 5
+        side = process('side', [slot(choice('c', amount=2)), slot(choice('c'), role='presence')], ['d'])
+        dataset = self.dataset([main, side], ['a', 'b', 'c', 'd'])
+        args = dict(main_path={'resource_ids': ['a', 'b'], 'process_ids': ['main']},
+                    byproduct_id='c', return_id='d')
+        result = dataset.plan_recycling(**args)
+        alternative, = result['alternatives']
+        self.assertEqual(alternative['recovery']['net_returned'], {'numerator': 2, 'denominator': 1})
+        self.assertNotIn('c', alternative['combined_startup']['required_start_stock'])
+        short = dataset.plan_recycling(**args, main_runs={'numerator': 1, 'denominator': 5})
+        self.assertEqual(short['status'], 'unsupported')
+        self.assertIsNone(short['alternatives'][0]['recovery'])
+
+    def test_recycling_checks_fixed_presence_at_later_steps(self):
+        main = process('main', [slot(choice('a')), slot(choice('d'))], ['b', 'c'])
+        first = process('first', [slot(choice('c'))], ['middle'])
+        last = process('last', [slot(choice('middle')), slot(choice('c', amount=2), role='presence')], ['d'])
+        dataset = self.dataset([main, first, last], ['a', 'b', 'c', 'middle', 'd'])
+        result = dataset.plan_recycling(main_path={'resource_ids': ['a', 'b'], 'process_ids': ['main']},
+                                        byproduct_id='c', return_id='d')
+        self.assertEqual(result['status'], 'unsupported')
+        self.assertIsNone(result['alternatives'][0]['recovery'])
+
     def test_recycling_preserves_extra_and_inputs_startup_and_net_return(self):
         main = process('main', [slot(choice('a')), slot(choice('d', amount=4))], ['b', 'c'])
         main['outputs'][1]['amount'] = 2
