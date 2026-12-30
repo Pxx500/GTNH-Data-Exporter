@@ -40,9 +40,11 @@ def choice_resources(connection, choice, *, limit=None, candidate_id=None):
             values += (candidate_id,)
         if limit is not None:
             values += (limit,)
+        # Keep the group lookup before the member join. Otherwise a single ID
+        # probe can scan every metadata variant of the candidate's registry name.
         return [row[0] for row in connection.execute("""
             SELECT DISTINCT candidate.id FROM members
-            JOIN resources member ON member.id=members.resource_id
+            CROSS JOIN resources member ON member.id=members.resource_id
             JOIN resources candidate ON candidate.kind=member.kind AND candidate.registry_name=member.registry_name
                 AND (member.metadata IS candidate.metadata OR member.metadata=32767)
             WHERE members.group_id=?

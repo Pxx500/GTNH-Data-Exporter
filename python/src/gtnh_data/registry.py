@@ -67,6 +67,15 @@ class SnapshotRegistry:
             raise DatasetError('Choose two different snapshot IDs')
         return compare(self.get(snapshot_id), self.get(other_snapshot_id), output_id, process_ids, path_resource_ids, limit)
 
+    def analyze_chain_impact(self, *, snapshot_id, other_snapshot_id, start_id, target_id,
+                             path_selection='material', max_depth=64, max_paths=20, limit=5):
+        """Check selected dependencies in both directions, including paths unique to the other capture."""
+        from .chain_impact import analyze
+        if snapshot_id == other_snapshot_id:
+            raise DatasetError('Choose two different snapshot IDs')
+        return analyze(self.get(snapshot_id), self.get(other_snapshot_id), start_id, target_id, limit,
+                       path_selection=path_selection, max_depth=max_depth, max_paths=max_paths)
+
     @staticmethod
     def _backup(source, destination):
         with closing(sqlite3.connect(f'{source.as_uri()}?mode=ro', uri=True)) as reader:

@@ -163,6 +163,32 @@ can reflect exporter or coverage changes. A missing exact identity, a producer
 limit or a missing transition cannot establish that the pack has no alternative
 route. Run a fresh trace in the second snapshot to find other paths.
 
+## Check the impact of a mod update on a chain
+
+Use registry tool `analyze_chain_impact` with `snapshot_id`, `other_snapshot_id`,
+`start_id` and `target_id`. Resolve the endpoints in the first capture only.
+Material search requires a prepared index in both captures. Use `path_selection`
+to select material, diverse or shortest paths explicitly.
+
+1. Read `forward` for paths selected in the first snapshot and `reverse` for
+   paths selected in the other snapshot. Both follow the original direction
+   from start to target. Each step is checked against the opposite catalog,
+   independently of which paths that search selected.
+2. Check `route_status`, `limit_reasons`, `path_counts` and `omitted_findings`.
+   An absent endpoint prevents the second search. `incomplete` indicates a
+   comparison limit. `missing_transition` means an identity or a direct step
+   was absent. Longer routes may still exist.
+3. Use `findings` for the process IDs and source search terms. An alternative
+   in the same family with the fewest differing fields is a lead. Ties are
+   ambiguous. Compare `input_slots`, `output_changes`, machine settings and
+   `condition_keys` before attributing an edit. A null `other_resource_id` in
+   a slot sample means the opposite catalog lacks that exact identity.
+4. Treat `same_captured_options` as agreement on the recorded resources,
+   quantities, roles and consumption chances for that slot. It does not prove
+   equivalent native predicates for arbitrary stacks. An
+   `uninterpreted_native_text_only` condition difference may vary across runs.
+   The manifest identifies a class or host version, not the cause of the change.
+
 ## Inspect a material search while it runs
 
 Use `start_trace_search` for a material query whose results may improve during

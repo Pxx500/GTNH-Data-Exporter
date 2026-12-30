@@ -17,7 +17,10 @@ With `mcp --registry`, call `list_snapshots` first and include the selected
 can add imported indexes through `register_snapshot` without replacing other
 captures or restarting the MCP. See the [registry setup](README.md#several-pack-versions-in-one-mcp).
 
-Use `compare_snapshots` in registry mode to check an output or a path against
-another capture. Supply IDs from the first snapshot only. For empty traces,
+Use `compare_snapshots` in registry mode to check an output or a specific path
+against another capture. To discover paths in both snapshots and locate
+changed steps, call `analyze_chain_impact` with `snapshot_id`,
+`other_snapshot_id`, `start_id` and `target_id`. Supply resource and process
+IDs from the first snapshot only. For empty traces,
 inspect `diagnostics` and follow sample process IDs with `inspect_process_source`
 to locate native classes, captured registration traces and NBT decisions.

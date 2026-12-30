@@ -70,31 +70,40 @@ class _Capture:
             result['research'] = dict(research, resource_id=self.symbol(research['resource_id']))
         return result
 
+    def input_slot(self, slot):
+        choices = []
+        for choice in slot['choices']:
+            match = dict(choice['match'])
+            if match.get('group_id') is not None:
+                match['group_id'] = self.group(match['group_id'])
+            rid = choice.get('resource_id')
+            choices.append(dict(choice, match=match, resource_id=self.symbol(rid) if rid is not None else None))
+        return dict(slot, choices=choices)
+
+    def output(self, row):
+        return dict(row, resource_id=self.symbol(row['resource_id']))
+
     def declaration(self, record):
         # Normalize only declared references. Opaque native conditions and NBT
         # can contain arbitrary strings that happen to look like local IDs.
-        inputs = []
-        for slot in record['inputs']:
-            choices = []
-            for choice in slot['choices']:
-                match = dict(choice['match'])
-                if match.get('group_id') is not None:
-                    match['group_id'] = self.group(match['group_id'])
-                rid = choice.get('resource_id')
-                choices.append(dict(choice, match=match, resource_id=self.symbol(rid) if rid is not None else None))
-            inputs.append(dict(slot, choices=choices))
-        outputs = [dict(out, resource_id=self.symbol(out['resource_id'])) for out in record['outputs']]
+        inputs = [self.input_slot(slot) for slot in record['inputs']]
+        outputs = [self.output(out) for out in record['outputs']]
         fields = {k: v for k, v in record.items() if k not in ('id', 'display_name', 'provenance')}
         fields.update(inputs=inputs, outputs=outputs, conditions=self.conditions(record))
         return {k: _json(v) for k, v in fields.items()}
 
-    def producers(self, rid):
+    def producer_ids(self, rid):
         rows = self.connection.execute("""
             SELECT DISTINCT process_id FROM outputs WHERE resource_id=? ORDER BY process_id LIMIT ?
         """, (rid, PRODUCER_LIMIT + 1)).fetchall()
         if len(rows) > PRODUCER_LIMIT:
             return None
-        return self.dataset._ordered_records(self.connection, 'processes', [r[0] for r in rows])
+        return [r[0] for r in rows]
+
+    def producers(self, rid):
+        ids = self.producer_ids(rid)
+        if ids is not None:
+            return self.dataset._ordered_records(self.connection, 'processes', ids)
 
     def flow(self, process, source, target):
         return self.dataset._transition(self.connection, process, source, target)['potential_flow']
@@ -130,7 +139,8 @@ def _output(left, right, rid, limit):
                 only_here=removed[:limit], only_there=added[:limit], samples_truncated=max(len(removed), len(added)) > limit)
 
 
-def _step(left, right, pid, source, target, mapped, limit):
+def _step(left, right, pid, source, target, mapped, limit, *, inspection_budget=None):
+    """Batch impact needs one exact witness. Explicit path comparison enumerates duplicates."""
     recipe = left.dataset._record(left.connection, 'processes', pid)
     if not left.flow(recipe, source, target):
         raise DatasetError(f'No captured consumption/output transition for {pid}: {source} -> {target}')
@@ -138,12 +148,17 @@ def _step(left, right, pid, source, target, mapped, limit):
     if None in mapped:
         return dict(result, status='resource_identity_absent')
     other_source, other_target = mapped
-    candidates = right.producers(other_target)
-    if candidates is None:
+    ids = right.producer_ids(other_target)
+    if ids is None:
         return dict(result, status='producer_limit')
+    if inspection_budget is not None and len(ids) > inspection_budget:
+        return dict(result, status='inspection_limit')
+    candidates = right.dataset._ordered_records(right.connection, 'processes', ids)
     original = left.declaration(recipe)
     matches, alternatives = [], []
+    examined = 0
     for candidate in candidates:
+        examined += 1
         if not right.flow(candidate, other_source, other_target):
             continue
         summary = {k: candidate[k] for k in ('id', 'family', 'executable')}
@@ -155,13 +170,20 @@ def _step(left, right, pid, source, target, mapped, limit):
             continue
         fields = _differences(original, right.declaration(candidate))
         if not fields:
+            if inspection_budget is not None:
+                return dict(result, status='declaration_found', examined=examined)
             matches.append(candidate['id'])
         else:
             alternatives.append(dict(summary, different_fields=fields))
     if matches:
         return dict(result, status='declaration_found', other_process_ids=matches[:limit],
                     samples_truncated=len(matches) > limit)
-    alternatives.sort(key=lambda row: (row['family'] != recipe['family'], row['id']))
+    if inspection_budget is not None:
+        result['examined'] = examined
+        result['candidate_count'] = len(alternatives)
+        alternatives.sort(key=lambda row: (row['family'] != recipe['family'], len(row.get('different_fields', ())), row['id']))
+    else:
+        alternatives.sort(key=lambda row: (row['family'] != recipe['family'], row['id']))
     return dict(result, status='other_transitions' if alternatives else 'no_matching_transition',
                 candidates=alternatives[:limit], samples_truncated=len(alternatives) > limit)
 

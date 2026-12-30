@@ -34,6 +34,13 @@ captured registration evidence and dynamic output decisions. In registry
 mode, `compare_snapshots` checks a path or one output's producers against
 another capture even when local IDs have changed.
 
+To investigate a mod update, call `analyze_chain_impact` with two registered
+snapshot IDs and the start and target IDs from the first capture. It traces
+both catalogs, checks each selected transition, and identifies recipe and
+ingredient differences with source search terms. See the
+[workflow guide](python/src/gtnh_data/agent_guide.md#check-the-impact-of-a-mod-update-on-a-chain)
+for interpretation and limits.
+
 Run `python python/scripts/benchmark_mcp_traces.py DATABASE REPORT.json` against
 a prepared GTNH index to compare 30 pairs of compact and overview responses
 over local MCP stdio. The report measures minified structured JSON bytes and

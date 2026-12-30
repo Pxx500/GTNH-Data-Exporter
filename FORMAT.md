@@ -771,6 +771,31 @@ path declarations. Larger sets return `producer_limit` without a partial diff.
 These checks cover declarations, including potentially disabled and unresolved
 records. They do not compare whole packs or establish feasibility.
 
+Registry operation `analyze_chain_impact` traces a pair of endpoints in both
+snapshots. IDs belong to `snapshot_id`. The reverse report uses IDs from
+`other_snapshot_id` and swaps the catalogs while preserving flow direction.
+It defaults to material search, depth 64 and 20 paths. Up to 20 paths per
+direction are checked. Each distinct process/input/output triple is checked
+once per direction against the opposite catalog. Step counts include repeated
+occurrences. A step is incomplete if its producer list exceeds the producer
+limit or cannot fit in the remaining budget of 50,000 inspections per
+direction. Only inspected producers count against the budget. A single
+incomplete step marks the selected path incomplete. Otherwise
+a missing transition takes precedence over a different declaration. A matched
+path has a declaration witness for every step. No path count certifies yield,
+cofeed availability, native execution or exhaustive discovery.
+
+The `limit` parameter retains 1 to 20 detailed findings per direction (default
+5). Each finding records zero-based path indices and the step index in the
+first such path. Candidate samples prefer the same family and fewer changed
+top-level fields. Ties never select a specific edit. For a unique leading
+candidate, ordered pairs use the reporting snapshot first. Up to five changed
+input and output positions are described. A changed input slot expands at
+most 4096 concrete predicate matches per side after deduplicating repeated
+effects. Compare slot roles and sets of typed identities, amounts and exact
+consumption probabilities. Each difference includes up to five examples.
+Equal declarations do not trigger a scan of all wildcard variants.
+
 Empty traces in every view include `diagnostics`. It distinguishes bounded
 searches from `not_found`, identifies endpoint conflicts and, when there is
 no early conflict, samples up to three indexed processes at each endpoint.

@@ -140,6 +140,14 @@ def create_server(dataset: Dataset | SnapshotRegistry) -> Server:
             (*schema['required'], 'snapshot_id')))
             for name, (description, schema) in operations.items()}
         operations.update({
+            'analyze_chain_impact': ('Trace the same endpoints in both snapshots and check every selected step against the opposite catalog. Supply start_id and target_id from snapshot_id. Reports affected paths, alternative recipes, concrete slot changes and source hints. Review search and inspection limits. Material requires both prepared indexes', _schema({
+                'snapshot_id': STRING, 'other_snapshot_id': STRING, 'start_id': STRING, 'target_id': STRING,
+                'path_selection': {'enum': ['material', 'diverse', 'shortest'], 'default': 'material'},
+                'max_depth': _trace_properties['max_depth'],
+                'max_paths': {'type': 'integer', 'minimum': 1, 'maximum': 20, 'default': 20},
+                'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20, 'default': 5,
+                          'description': 'Maximum detailed findings per direction. Counts include all selected paths.'}},
+                ('snapshot_id', 'other_snapshot_id', 'start_id', 'target_id'))),
             'compare_snapshots': ('Compare captured producer declarations for one output_id OR check a trace path using process_ids and path_resource_ids. All local IDs belong to snapshot_id. Matches in other_snapshot_id use exact typed identities. Check limits and ambiguous candidates before inferring changes', _schema({
                 'snapshot_id': STRING, 'other_snapshot_id': STRING, 'output_id': STRING,
                 'process_ids': {**IDS, 'minItems': 1, 'maxItems': 20},
