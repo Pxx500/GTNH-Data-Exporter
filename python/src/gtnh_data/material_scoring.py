@@ -30,6 +30,57 @@ def material_comparison(left, right):
     return 4
 
 
+class Predecessors:
+    """One validated reverse lookup, shared by histories reaching the same resource."""
+
+    _MIN_INDEXED_ROWS = 32
+    _MAX_ORDERS = 8
+
+    def __init__(self, remaining, entries):
+        self.remaining = remaining
+        self.entries = entries
+        self._orders = None
+        # Small lists cost less to scan than to index and retain per history
+        if len(entries) >= self._MIN_INDEXED_ROWS:
+            self._orders = {}
+            self._inputs = frozenset(row[2] for row in entries)
+            self._processes = frozenset(row[0] for row in entries)
+
+    def choices(self, scoring, resources, processes, remaining, reference, search):
+        # Only history members present in this lookup can close a cycle.
+        # Depth and objective still affect eligibility and sibling order.
+        key = None
+        if self._orders is not None:
+            key = (remaining, reference, self._inputs.intersection(resources),
+                   self._processes.intersection(processes))
+            cached = self._orders.get(key)
+            if cached is not None:
+                ordered, pruned = cached
+                search['distance_pruned_states'] += pruned
+                return ordered
+
+        candidates = []
+        pruned = 0
+        for pid, _, source, position, distance in self.entries:
+            if source in resources or pid in processes:
+                continue
+            if distance >= remaining:
+                pruned += 1
+                continue
+            candidates.append(scoring.candidate(source, resources[-1], position, pid, distance, reference))
+        ordered = tuple(scoring.ordered_candidates(candidates, reference)) if candidates else ()
+        search['distance_pruned_states'] += pruned
+        partial = search['partial_expansion']
+        partial['candidate_validations'] += len(self.entries)
+        partial['sorted_candidates'] += len(ordered)
+        if key is not None:
+            # Bound retained orderings even when each path excludes a different edge
+            if len(self._orders) == self._MAX_ORDERS:
+                self._orders.pop(next(iter(self._orders)))
+            self._orders[key] = ordered, pruned
+        return ordered
+
+
 class MaterialScoring:
     """Evidence and memoized scores belong to one resumable search."""
 

@@ -24,7 +24,7 @@ from .balance import quantity
 from .matching import choice_resources, consumes, match_key
 from .material_frontier import ExpansionQueue, Frontier
 from .material_returns import ReturnWindows
-from .material_scoring import MaterialScoring, material_comparison
+from .material_scoring import MaterialScoring, Predecessors, material_comparison
 
 ANALYSIS_VERSION = 8
 
@@ -596,18 +596,18 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
 
         def predecessors(rid, remaining=max_depth):
             # A wider query already validated all inputs reachable at a smaller
-            # depth. The caller still checks distance against its current spine.
+            # depth. Each ordering still enforces the current distance bound.
             cached = reverse.get(rid)
-            if cached is not None and cached[0] >= remaining:
+            if cached is not None and cached.remaining >= remaining:
                 search['prepared_lookup_hits'] += 1
-                return cached[1]
+                return cached
             entries = []
-            rows = connection.execute('''SELECT DISTINCT o.process_id,i.slot,m.resource_id,o.position,p.tier,p.tier_status
+            rows = connection.execute('''SELECT DISTINCT o.process_id,i.slot,m.resource_id,o.position,p.tier,p.tier_status,d.depth
                 FROM outputs o JOIN processes p ON p.id=o.process_id
                 JOIN inputs i ON i.process_id=o.process_id JOIN matches m ON m.match_id=i.match_id
                 JOIN distance d ON d.resource_id=m.resource_id
                 WHERE o.resource_id=? AND d.depth<? ORDER BY o.process_id,i.slot,m.resource_id''', (rid, remaining))
-            for pid, si, input_id, position, tier, tier_status in rows:
+            for pid, si, input_id, position, tier, tier_status, distance in rows:
                 if pid not in examined:
                     if len(examined) >= search['limit']:
                         reasons.add('search_process_limit')
@@ -629,13 +629,13 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                     if 'search_work_limit' in reasons:
                         break
                     continue
-                entries.append((pid, si, input_id, position))
-            reverse[rid] = remaining, entries
-            return entries
+                entries.append((pid, si, input_id, position, distance))
+            reverse[rid] = Predecessors(remaining, entries)
+            return reverse[rid]
 
         jobs = {}
-        target_entries = [entry for entry in predecessors(target_id) if entry[2] != target_id]
-        for pid, si, input_id, position in target_entries:
+        target_entries = [entry for entry in predecessors(target_id).entries if entry[2] != target_id]
+        for pid, si, input_id, _, _ in target_entries:
             key = pid, si
             job = jobs.setdefault(key, {'pid': pid, 'slot': si, 'candidates': set(), 'heap': [], 'seen': Frontier(), 'cursors': {}})
             job['candidates'].add(input_id)
@@ -664,13 +664,13 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
         distance_weight = 3 if len(jobs) > min(max_paths, distinct) else 0
         classes['remaining_hop_weight'] = distance_weight
         scoring = MaterialScoring(canonical, connection, search, start_id, distance_weight)
-        for pid, si, input_id, position in target_entries:
+        for pid, si, input_id, position, distance in target_entries:
             job = jobs[pid, si]
-            if distances[nodes[input_id]] + 1 > max_depth:
+            if distance + 1 > max_depth:
                 search['distance_pruned_states'] += 1
                 continue
-            score = scoring.penalty(input_id, target_id, position, pid) + distance_weight * distances[nodes[input_id]]
-            heappush(job['heap'], (score, 1 + distances[nodes[input_id]], (target_id, input_id), (pid,)))
+            score = scoring.penalty(input_id, target_id, position, pid) + distance_weight * distance
+            heappush(job['heap'], (score, 1 + distance, (target_id, input_id), (pid,)))
             search['queued_states'] += 1
             search['peak_queue'] = max(search['peak_queue'], len(job['heap']))
 
@@ -713,18 +713,9 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                 reference_search = job.get('objective') == 'hops'
                 if reference_search:
                     reference_bounds.add((rid, scope - depth))
-                choices = []
-                for pid, _, input_id, position in predecessors(rid, scope - depth):
-                    queue.partial['candidate_validations'] += 1
-                    if input_id in rr or pid in pp:
-                        continue
-                    if distances[nodes[input_id]] + depth + 1 > scope:
-                        search['distance_pruned_states'] += 1
-                        continue
-                    choices.append(scoring.candidate(input_id, rid, position, pid,
-                                                     distances[nodes[input_id]], reference_search))
+                remaining = scope - depth
+                choices = predecessors(rid, remaining).choices(scoring, rr, pp, remaining, reference_search, search)
                 if choices:
-                    choices = scoring.ordered_candidates(choices, reference_search)
                     # Replace the parent's estimate with each child's distance exactly once
                     base = score[1] if reference_search else score - distance_weight * distances[nodes[rid]]
                     queue.defer(job, rr, pp, choices, base)

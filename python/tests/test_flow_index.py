@@ -6,6 +6,7 @@ from pathlib import Path
 from contextlib import closing
 
 from gtnh_data import Dataset, DatasetError, flow_index
+from gtnh_data.material_scoring import MaterialScoring, Predecessors
 from .artifacts import choice, process, resource, slot, snapshot
 
 
@@ -46,6 +47,48 @@ def recovery_fixture(root, *, explicit=True):
                process('finish', [slot(choice('alloy-ingot'))], ['target'])]
     dataset = Dataset.import_snapshot(snapshot(root / 'capture', resources=rows, processes=recipes), root / 'index.sqlite')
     return dataset, {row['id']: row for row in recipes}
+
+
+class PredecessorTests(unittest.TestCase):
+    def test_orders_share_only_eligible_continuations(self):
+        rows = [(f'p{i}', 0, f'r{i}', 0, i % 3) for i in range(60)]
+        # Repeated input slots should still produce one concrete continuation
+        lookup = Predecessors(5, rows + [('p0', 1, 'r0', 0, 0)])
+        partial = {'candidate_validations': 0, 'sorted_candidates': 0}
+        search = {'distance_pruned_states': 0, 'partial_expansion': partial}
+
+        class Scores:
+            ordered_candidates = MaterialScoring.ordered_candidates
+
+            def machine_order(self, pid):
+                return 1
+
+            def candidate(self, source, dest, position, pid, distance, reference):
+                return 3 - distance, distance, pid, source
+
+        scoring = Scores()
+
+        def choices(resource='a', process='b', remaining=5, reference=False):
+            return lookup.choices(scoring, (resource, 'target'), (process,), remaining, reference, search)
+
+        initial = choices()
+        self.assertEqual(len(initial), 60)
+        self.assertIs(choices('other', 'unused'), initial)
+        self.assertEqual(partial, {'candidate_validations': 61, 'sorted_candidates': 60})
+        self.assertEqual(initial[0][1], 2)
+        self.assertEqual(choices(reference=True)[0][1], 0)
+        self.assertEqual(len(choices('r0')), 59)
+        self.assertNotIn('r0', [row[3] for row in choices('r0')])
+        self.assertEqual(len(choices(process='p1')), 59)
+        self.assertEqual(len(choices('r0', 'p1')), 58)
+        shallow = choices(remaining=2)
+        self.assertEqual(len(shallow), 40)
+        self.assertIs(choices(remaining=2), shallow)
+        self.assertEqual(search['distance_pruned_states'], 40)
+        for i in range(60):
+            self.assertEqual(len(choices(f'r{i}')), 59)
+        self.assertLessEqual(len(lookup._orders), lookup._MAX_ORDERS)
+        self.assertEqual(choices(), initial)
 
 
 class FlowIndexTests(unittest.TestCase):

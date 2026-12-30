@@ -117,7 +117,6 @@ class ExpansionQueue:
     def defer(self, job, rr, pp, choices, base):
         cursor_id = self.partial['created_cursors']
         self.partial['created_cursors'] += 1
-        self.partial['sorted_candidates'] += len(choices)
         self.partial['retained_candidates'] += len(choices)
         self.partial['deferred_candidates'] += len(choices)
         for counter in ('retained_candidates', 'deferred_candidates'):
