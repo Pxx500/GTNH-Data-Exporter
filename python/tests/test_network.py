@@ -51,6 +51,28 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(solution["net_imports"], {"water": 1000})
         self.assertEqual(solution["startup"]["required_start_stock"], {"water": 1000, "empty_cell": 1, "circuit": 1})
 
+    def test_missing_net_supply_cascades_before_worker_startup(self):
+        records = [variant("assembly", [slot("part", 1)], [("product", 1)], 1),
+                   variant("part", [slot("reagent", 1)], [("part", 1)], 1),
+                   variant("loss", [slot("reagent", 2)], [("reagent", 1)], 1)]
+        with patch("gtnh_data.network.subprocess.Popen") as launch:
+            result = solve_network(records, target_id="product", allowed_feed_ids=set(),
+                                   start_stock={"reagent": 10})
+            launch.assert_not_called()
+        self.assertEqual(result["status"], "infeasible")
+        self.assertEqual(result["search"]["columns"], 3)
+        self.assertEqual(result["search"]["solves"], 0)
+
+    def test_pruning_keeps_other_producers_and_original_variant_ids(self):
+        records = [variant("blocked", [slot("missing", 1)], [("part", 1)], 1),
+                   variant("good", [slot("feed", 1)], [("part", 1)], 5),
+                   variant("assembly", [slot("part", 1)], [("product", 1)], 1)]
+        result = solve_network(records, target_id="product", allowed_feed_ids={"feed"})
+        self.assertEqual(result["status"], "complete")
+        solution, = result["solutions"]
+        self.assertEqual(solution["objective_value"], 6)
+        self.assertEqual([step["variant_id"] for step in solution["executions"]], ["good", "assembly"])
+
     def test_lossy_regeneration_cannot_hide_an_external_reagent(self):
         records = [variant("a", [slot("water", 1), slot("x", 2)], [("y", 1), ("hydrogen", 1)], 1),
                    variant("b", [slot("y", 1)], [("x", 1)], 1)]
@@ -170,7 +192,9 @@ class NetworkTests(unittest.TestCase):
                 self.assertFalse(result["search"]["complete"])
 
     def test_independent_rejection_invalidates_worker_completion(self):
-        records = [variant("f", [slot("F", 1)], [("T", 1)], 1),
+        # Keep both columns viable in isolation from the worker response.
+        # The second requires Z from the first and cannot run alone
+        records = [variant("f", [slot("F", 1)], [("T", 1), ("Z", 1)], 1),
                    variant("z", [slot("Z", 1)], [("T", 1)], 1)]
         stdout = ('{"type":"progress","solve":1}\n'
                   '{"type":"solution","solve":1,"runs":["1","0"],"objective":"1"}\n'

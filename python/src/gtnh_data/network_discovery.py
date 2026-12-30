@@ -1,35 +1,208 @@
 """Discover bounded producer variants with the same predicate and scope rules as Dataset."""
 
 import json
-from collections import Counter, deque
+from collections import Counter, deque, namedtuple
 from itertools import product
 
 from .artifacts import DatasetError, _json
 from .balance import native_projection_issue
-from .matching import accounting_key, choice_resources, match_key
+from .matching import accounting_key, choice_resources, consumes, match_key
 
 
-def _producers(connection, resource_id, preferred, priorities):
-    # Rank only producers of this resource. A global list of every process
-    # consuming a common feed or coproduct can dwarf the candidate set.
-    order, parameters = [], [resource_id]
-    if preferred:
-        order.append("id IN (SELECT value FROM json_each(?)) DESC")
-        parameters.append(_json(preferred))
-    # Unary + keeps SQLite from probing input_resource for every ID in
-    # a large set. Read the few inputs of the current process instead.
-    # Both sides of the membership test are text resource IDs.
-    for ids in priorities:
-        if ids:
-            order.append("""EXISTS (SELECT 1 FROM inputs WHERE process_id=records.id
-                            AND +resource_id IN (SELECT value FROM json_each(?))) DESC""")
-            parameters.append(_json(sorted(ids)))
-    order.extend(("json_array_length(payload,'$.inputs')", "id"))
-    return connection.execute("""SELECT id,payload FROM records WHERE collection='processes'
-        AND id IN (SELECT process_id FROM outputs WHERE resource_id=?) ORDER BY """ + ','.join(order), parameters)
+_HINT_PROCESS_LIMIT = 512
+_HINT_FANOUT = 48
 
 
-def _input_options(connection, process, selections, choice_cache, excluded_ids, exclude):
+def _feed_neighborhood(connection, feeds, excluded_ids):
+    """Two bounded steps along literal inputs, used only to order producers.
+
+    Don't let a ubiquitous container or a large feed profile expand into
+    a scan of the snapshot. Hints never admit a process or prove supply.
+    """
+    distance = {}
+    frontier = feeds
+    visited = feeds | excluded_ids
+    remaining = _HINT_PROCESS_LIMIT
+    for depth in (1, 2):
+        layer = set()
+        for rid in sorted(frontier):
+            ids = [row[0] for row in connection.execute("""
+                SELECT process_id FROM inputs WHERE resource_id=? AND role='consume'
+                ORDER BY process_id LIMIT ?""", (rid, _HINT_FANOUT))]
+            if not ids or (depth > 1 and len(ids) == _HINT_FANOUT):
+                continue
+            ids = ids[:remaining]
+            rows = connection.execute("""SELECT payload FROM records WHERE collection='processes'
+                AND id IN (SELECT value FROM json_each(?))""", (_json(ids),))
+            for row in rows:
+                process = json.loads(row[0])
+                if sum(slot['role'] == 'consume' for slot in process['inputs']) <= 2:
+                    layer.update(o['resource_id'] for o in process['outputs'])
+            remaining -= len(ids)
+            if remaining <= 0:
+                break
+        frontier = layer - visited
+        distance.update(dict.fromkeys(frontier, depth))
+        if not frontier or remaining <= 0:
+            break
+        visited.update(frontier)
+    return distance
+
+
+# A step away from a feed costs less than adding another required input.
+# Reversing an already selected producer rarely brings the feed closer.
+_SLOT_COST = 3
+_COPRODUCT, _FEED = 0, 1
+_PRODUCED, _UNKNOWN, _TARGET = 9, 10, 20
+_Candidate = namedtuple('_Candidate', 'pid best consumed outputs slots worst')
+
+
+class _ProducerOrder:
+    """Rank cheap connections before spending the budget on alternative routes."""
+
+    def __init__(self, target, feeds, preferred, distances):
+        self.target, self.feeds, self.preferred = target, feeds, set(preferred)
+        self.distances = distances
+        self.coproducts = set()
+        self.produced = set()
+
+    def record(self, rid, positive_outputs):
+        self.produced.add(rid)
+        self.coproducts.update(output for output in positive_outputs if output != rid)
+
+    def _rank(self, rid):
+        if rid == self.target:
+            return _TARGET
+        if rid in self.coproducts:
+            return _COPRODUCT
+        if rid in self.feeds:
+            return _FEED
+        if rid in self.produced:
+            return _PRODUCED
+        if rid in self.distances:
+            return _SLOT_COST + self.distances[rid]
+        return _UNKNOWN
+
+    def _candidates(self, connection, rid):
+        rows = connection.execute("""
+            SELECT id, json_array_length(payload,'$.outputs'), json_array_length(payload,'$.inputs'),
+                   (SELECT json_group_array(json_array(slot, resource_id)) FROM inputs
+                    WHERE process_id=records.id AND role='consume')
+            FROM records WHERE collection='processes'
+            AND id IN (SELECT process_id FROM outputs WHERE resource_id=?)""", (rid,))
+        for pid, outputs, slots, inputs in rows:
+            ranks = {}
+            for slot, resource in json.loads(inputs):
+                rank = self._rank(resource)
+                if slot not in ranks or rank < ranks[slot]:
+                    ranks[slot] = rank
+            yield _Candidate(pid, min(ranks.values(), default=0), len(ranks), outputs, slots,
+                             max(ranks.values(), default=0))
+
+    def producers(self, connection, rid):
+        # Keep IDs between turns instead of retaining a sorted cursor of blobs
+        def priority(row):
+            pid, best, consumed, outputs, slots, worst = row
+            if rid == self.target:
+                return best, consumed, outputs, slots, pid
+            # First connect feeds or recycle a byproduct directly. Then
+            # prefer producers whose inputs all have a nearby source.
+            if best == _FEED or (best == _COPRODUCT and consumed == 1):
+                return 0, consumed, outputs, best, slots, pid
+            if worst < _UNKNOWN and best < _PRODUCED:
+                return 1, consumed, outputs, best, slots, pid
+            return 2, best + _SLOT_COST * consumed, consumed, outputs, slots, pid
+
+        rows = sorted(self._candidates(connection, rid), key=priority)
+        leading = [r.pid for r in rows if r.pid in self.preferred]
+        if rows and rid != self.target:
+            # Give a low-input source of coproducts and a simple conversion
+            # one turn each before a long tail of similar producers.
+            broad = min(rows, key=lambda r: (max(r.consumed, 1), -r.outputs, r.slots, r.pid))
+            simple = min(rows, key=lambda r: (r.consumed, r.outputs, r.best, r.slots, r.pid))
+            leading.extend((rows[0].pid, broad.pid, simple.pid))
+        return iter(dict.fromkeys(leading + [row.pid for row in rows]))
+
+
+class _Frontier:
+    """Give each new consumable one producer before exploring alternatives.
+
+    Presence-only inputs still need a structural closure for acquisition.
+    Promote them immediately if another recipe actually consumes them.
+    """
+
+    def __init__(self, order, max_depth):
+        self.order = order
+        self.max_depth = max_depth
+        self.depth = {order.target: 0}
+        self.required = deque([order.target])
+        self.alternatives = deque()
+        self.tools = {}  # Ordered pending presence requirements
+        self.producers = {}
+        self.children = {}
+
+    def candidates(self, connection):
+        while self.required or self.alternatives or self.tools:
+            if not self.required:
+                if self.alternatives:
+                    self.required.append(self.alternatives.popleft())
+                else:
+                    rid = next(iter(self.tools))
+                    del self.tools[rid]
+                    if self.depth[rid] >= self.max_depth:
+                        continue
+                    self.required.append(rid)
+            rid = self.required[0]
+            if rid in self.order.feeds:
+                self.required.popleft()
+                continue
+            if rid not in self.producers:
+                self.producers[rid] = self.order.producers(connection, rid)
+            pid = next(self.producers[rid], None)
+            if pid is None:
+                self.required.popleft()
+                del self.producers[rid]
+                continue
+            # Rejected declarations don't spend this resource's turn
+            yield rid, pid
+
+    def accept(self, process, selected, positive_outputs):
+        rid = self.required[0]
+        self.order.record(rid, positive_outputs)
+        if rid != self.order.target or process['id'] not in self.order.preferred:
+            self.alternatives.append(self.required.popleft())
+        edges = self.children.setdefault(rid, {})
+        for slot, choice in zip(process['inputs'], selected):
+            child = choice['resource_id']
+            if child in self.order.feeds:
+                continue
+            if child not in self.depth:
+                self.depth[child] = self.depth[rid] + 1
+                self.tools[child] = None
+            if child in self.tools and consumes(slot, slot['choices'][choice['choice_index']]):
+                del self.tools[child]
+                if self.depth[child] < self.max_depth:
+                    self.required.append(child)
+            edges[child] = None
+        self._relax_depths(rid)
+
+    def _relax_depths(self, rid):
+        # A later alternative may reach an existing chain at a shallower
+        # depth. Reopen only the resources previously stopped at the bound.
+        parents = [rid]
+        while parents:
+            parent = parents.pop()
+            depth = self.depth[parent] + 1
+            for child in self.children.get(parent, ()):
+                if depth >= self.depth[child]:
+                    continue
+                if self.depth[child] == self.max_depth and child not in self.tools:
+                    self.required.append(child)
+                self.depth[child] = depth
+                parents.append(child)
+
+
+def _input_options(connection, process, selections, choice_cache, excluded_ids, exclude, feeds):
     """Preserve native choice indices and charge each concrete predicate expansion once."""
     options, work = [], 0
     if set(selections) - {str(si) for si in range(len(process['inputs']))}:
@@ -63,7 +236,8 @@ def _input_options(connection, process, selections, choice_cache, excluded_ids, 
         if not available:
             exclude('unresolved_input', process['id'])
             return None, work
-        available.sort(key=lambda c: (c['resource_id'] != slot['choices'][c['choice_index']].get('resource_id'),
+        available.sort(key=lambda c: (c['resource_id'] not in feeds,
+                                      c['resource_id'] != slot['choices'][c['choice_index']].get('resource_id'),
                                       c['choice_index'], c['resource_id']))
         options.append(available)
     return options, work
@@ -116,26 +290,13 @@ def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_dep
         preferred = list(preferred_process_ids or [])
         for pid in preferred:
             dataset._record(connection, 'processes', pid)
-        queue, seen, choice_cache = deque([(target_id, 0, None)]), {target_id}, {}
+        choice_cache, checked = {}, set()
         included = {target_id} | feeds
         deferred = deque()
-        coproducts = set()
-        checked = set()
-        while queue and not reasons & {'candidate_process_limit', 'candidate_variant_limit', 'candidate_work_limit', 'candidate_resource_limit'}:
-            rid, depth, rows = queue.popleft()
-            if rid in feeds:
-                continue
-            if depth >= max_depth:
-                reasons.add('candidate_depth')
-                continue
-            if rows is None:
-                priorities = (feeds, coproducts) if rid == target_id else (coproducts, feeds)
-                rows = _producers(connection, rid, preferred, priorities)
-            row = next(rows, None)
-            if row is None:
-                continue
-            queue.append((rid, depth, rows))
-            pid = row['id']
+        distances = _feed_neighborhood(connection, feeds, excluded_ids) if max_variants > 1 else {}
+        order = _ProducerOrder(target_id, feeds, preferred, distances)
+        frontier = _Frontier(order, max_depth)
+        for rid, pid in frontier.candidates(connection):
             if pid in checked:
                 continue
             examined += 1
@@ -143,8 +304,9 @@ def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_dep
             if work > work_limit:
                 reasons.add('candidate_work_limit')
                 break
-            p = json.loads(row['payload'])
-            if not any(o['resource_id'] == rid and dataset._positive_output(o) for o in p['outputs']):
+            p = dataset._record(connection, 'processes', pid)
+            positive_outputs = {o['resource_id'] for o in p['outputs'] if dataset._positive_output(o)}
+            if rid not in positive_outputs:
                 continue
             checked.add(pid)
             if any(o['resource_id'] in excluded_ids for o in p['outputs']):
@@ -167,7 +329,7 @@ def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_dep
                 exclude('tier', pid)
                 continue
             options, matching_work = _input_options(connection, p, selections.get(pid, {}), choice_cache,
-                                                     excluded_ids, exclude)
+                                                     excluded_ids, exclude, feeds)
             work += matching_work
             if work > work_limit:
                 reasons.add('candidate_work_limit')
@@ -192,12 +354,9 @@ def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_dep
             included.update(candidate_resources)
             variants.append(_variant(p, selected, variant_counts))
             records[pid] = p
-            coproducts.update(o['resource_id'] for o in p['outputs'] if dataset._positive_output(o))
-            for c in selected:
-                child = c['resource_id']
-                if child not in seen:
-                    seen.add(child)
-                    queue.append((child, depth + 1, None))
+            frontier.accept(p, selected, positive_outputs)
+        if max_depth in frontier.depth.values():
+            reasons.add('candidate_depth')
         while deferred and len(variants) < max_variants and not reasons & {'candidate_process_limit', 'candidate_work_limit', 'candidate_resource_limit'}:
             p, combinations = deferred.popleft()
             selected = next(combinations, None)
@@ -209,7 +368,7 @@ def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_dep
                 break
             included.update(candidate_resources)
             for c in selected:
-                if c['resource_id'] not in seen and c['resource_id'] not in feeds:
+                if c['resource_id'] not in frontier.depth and c['resource_id'] not in feeds:
                     reasons.add('candidate_alternative_closure')
             variants.append(_variant(p, selected, variant_counts))
             deferred.append((p, combinations))

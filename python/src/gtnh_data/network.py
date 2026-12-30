@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 import time
-from collections import deque
+from collections import Counter, defaultdict, deque
 from fractions import Fraction
 from math import lcm
 
@@ -82,6 +82,36 @@ def _canonical_ids(value, ids):
     elif isinstance(value, list):
         for child in value:
             _canonical_ids(child, ids)
+
+
+def _supported_columns(columns, feeds):
+    """Eliminate only variants forced to zero by missing net supply.
+
+    A non-feed with no positive coefficient cannot have a net consumer
+    running. Removing those consumers can exhaust another resource's
+    producers. Cycles with an internal supply survive, even without seeds.
+    """
+    producers, consumers = Counter(), defaultdict(list)
+    for index, column in enumerate(columns):
+        for resource, amount in column["ledger"]["net"].items():
+            if amount > 0:
+                producers[resource] += 1
+            elif amount < 0 and resource not in feeds:
+                consumers[resource].append(index)
+
+    missing = [resource for resource in consumers if not producers[resource]]
+    removed = set()
+    while missing:
+        for index in consumers[missing.pop()]:
+            if index in removed:
+                continue
+            removed.add(index)
+            for resource, amount in columns[index]["ledger"]["net"].items():
+                if amount > 0:
+                    producers[resource] -= 1
+                    if not producers[resource] and resource in consumers:
+                        missing.append(resource)
+    return [column for index, column in enumerate(columns) if index not in removed]
 
 
 def _solver_payload(columns, costs, target_id, target_amount, feeds, primary_feed_id, max_solutions, max_solves):
@@ -195,6 +225,11 @@ def solve_network(variants, *, target_id, target_amount=1, allowed_feed_ids,
         result["search"].update(truncated=True, limit_reasons=["candidate_row_limit"])
         return result
     if not columns:
+        return result
+    columns = _supported_columns(columns, feeds)
+    if not any(column["ledger"]["net"].get(target_id, 0) > 0 for column in columns):
+        result["status"] = "infeasible"
+        result["search"]["complete"] = True
         return result
     costs = [column["energy"] if objective == "nominal_eu" else Fraction(1) for column in columns]
     payload = _solver_payload(columns, costs, target_id, target_amount, feeds, primary_feed_id, max_solutions, max_solves)

@@ -29,6 +29,66 @@ class NetworkPlanningTests(unittest.TestCase):
         self.assertEqual([v['process_id'] for v in result['variants']], ['z', 'b', 'from-loop'])
         self.assertIn('candidate_variant_limit', result['limit_reasons'])
 
+    def test_feed_neighborhood_connects_a_chain_before_unrelated_producers(self):
+        records = [process('a', [slot(choice('waste'))], ['target']),
+                   process('b', [slot(choice('target'))], ['part']),
+                   process('z', [slot(choice('part'))], ['target']),
+                   process('step', [slot(choice('precursor'))], ['part']),
+                   process('source', [slot(choice('feed'))], ['precursor'])]
+        dataset = self.dataset(records, ['target', 'part', 'precursor', 'feed', 'waste'])
+        result = dataset.discover_network('target', allowed_feed_ids=['feed'], max_variants=3)
+        self.assertEqual([v['process_id'] for v in result['variants']], ['z', 'step', 'source'])
+        self.assertIn('candidate_variant_limit', result['limit_reasons'])
+        scoped = dataset.plan_network('target', allowed_feed_ids=['feed'], objective='recipe_runs',
+                                      scope={'excluded_resource_ids': ['precursor']})
+        self.assertEqual(scoped['solutions'], [])
+        self.assertEqual(scoped['status'], 'incomplete')
+
+    def test_shorter_alternative_reopens_a_depth_limited_dependency(self):
+        records = [process('a', [slot(choice('detour'))], ['target']),
+                   process('b', [slot(choice('part'))], ['target']),
+                   process('detour', [slot(choice('part'))], ['detour']),
+                   process('parts', [slot(choice('feed'))], ['part'])]
+        dataset = self.dataset(records, ['target', 'detour', 'part', 'feed'])
+        result = dataset.discover_network('target', allowed_feed_ids=[], max_depth=2)
+        self.assertIn('candidate_depth', result['limit_reasons'])
+        self.assertEqual([v['process_id'] for v in result['variants']], ['a', 'detour', 'b', 'parts'])
+        result = dataset.discover_network('target', allowed_feed_ids=[], max_depth=3)
+        self.assertTrue(result['coverage_complete'])
+        self.assertEqual(len(result['variants']), 4)
+
+    def test_later_consumption_promotes_a_pending_presence_requirement(self):
+        records = [process('main', [slot(choice('tool'), role='presence'), slot(choice('part'))], ['target']),
+                   process('parts', [slot(choice('tool'))], ['part']),
+                   process('supply', [slot(choice('feed'))], ['tool']),
+                   process('unrelated', [slot(choice('detour'))], ['target'])]
+        dataset = self.dataset(records, ['target', 'part', 'feed', 'tool', 'detour'])
+        result = dataset.discover_network('target', allowed_feed_ids=['feed'], max_variants=3)
+        self.assertEqual([v['process_id'] for v in result['variants']], ['main', 'parts', 'supply'])
+
+    def test_consumed_inputs_precede_tools_but_tool_production_remains_discoverable(self):
+        records = [process('main', [slot(choice('tool'), role='presence'), slot(choice('part'))], ['target']),
+                   process('toolmaker', [slot(choice('feed'))], ['tool']),
+                   process('parts', [slot(choice('feed'))], ['part'])]
+        dataset = self.dataset(records, ['target', 'tool', 'part', 'feed'])
+        for limit in (2, 3):
+            result = dataset.discover_network('target', allowed_feed_ids=['feed'], max_variants=limit)
+            self.assertEqual([v['process_id'] for v in result['variants']], ['main', 'parts', 'toolmaker'][:limit])
+            self.assertEqual(result['variants'][0]['selections']['0']['resource_id'], 'tool')
+            self.assertEqual(result['coverage_complete'], limit == 3)
+
+    def test_feed_member_gets_first_variant_unless_explicitly_selected(self):
+        records = [process('main', [slot(choice('anchor', 'unified', group='g', amount=3))], ['target'])]
+        dataset = self.dataset(records, ['anchor', 'feed', 'target'], groups=[
+            {'id': 'g', 'kind': 'unified', 'name': 'g', 'members': ['anchor', 'feed'], 'provenance': {}}])
+        for requested in (None, 'anchor'):
+            selections = {'main': {'0': {'choice_index': 0, 'resource_id': requested}}} if requested else None
+            result = dataset.discover_network('target', allowed_feed_ids=['feed'], selections=selections,
+                                              max_variants=1)
+            self.assertEqual(result['variants'][0]['selections']['0']['resource_id'], requested or 'feed')
+            self.assertEqual(result['processes']['main'], records[0])
+            self.assertEqual(result['coverage_complete'], requested is not None)
+
     def test_eye_of_harmony_proxies_are_inspectable_but_never_solvable_producers(self):
         records = []
         for id, executable in [('old', True), ('new', None)]:
