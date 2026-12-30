@@ -7,7 +7,8 @@ from functools import partial
 from unittest.mock import patch
 from fractions import Fraction
 
-from gtnh_data.network import _solver_main, nominal_energy, solve_network as solve
+from gtnh_data.network import nominal_energy, solve_network as solve
+from gtnh_data.network_solver import _certified_output, _solver_main, _unit_optimum
 from .test_balance import recipe, slot
 
 
@@ -165,11 +166,56 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(request["target"], ["2", "0"])
         self.assertEqual(request["primary"], ["0", "-1"])
 
+    def test_exact_unit_optima_match_general_lp_with_exclusions_and_degenerate_rows(self):
+        from random import Random
+        from sympy.solvers.simplex import linprog
+
+        rng = Random(20261231)
+        for case in range(40):
+            width = rng.randrange(1, 8)
+
+            def coefficient():
+                return Fraction(rng.choice((0, 0, 0, -2, -1, 1, 3)), rng.randrange(1, 5))
+
+            target = [coefficient() for _ in range(width)]
+            costs = [Fraction(rng.randrange(1, 6), rng.randrange(1, 4)) for _ in range(width)]
+            matrix = [[coefficient() for _ in range(width)] for _ in range(rng.randrange(7))]
+            rows = [[(i, a) for i, a in enumerate(row) if a] for row in matrix]
+            excluded = {i for i in range(width) if rng.random() < 0.2}
+            with self.subTest(case=case):
+                optimum, _ = linprog([-v for v in target], [*matrix, costs], [0] * len(rows) + [1],
+                                     bounds={i: (0, 0) for i in excluded} or None)
+                runs, prices = _unit_optimum(rows, costs, target, excluded)
+                self.assertTrue(all(x >= 0 for x in runs))
+                self.assertTrue(all(runs[i] == 0 for i in excluded))
+                self.assertTrue(all(sum(a * runs[i] for i, a in row) <= 0 for row in rows))
+                self.assertEqual(_certified_output(rows, costs, target, excluded, runs, prices), -optimum)
+
+    def test_worker_rejects_uncertified_zero_and_suboptimal_feasible_output(self):
+        payload = {"constraints": [], "target": ["1", "2"], "amount": "1",
+                   "costs": ["1", "1"], "primary": None, "max_solutions": 1, "max_solves": 1}
+        for runs, prices in (([0, 0], [0]), ([1, 0], [1]), ([1, 0], [2]), ([0, 1], [-1])):
+            output = io.StringIO()
+            with self.subTest(runs=runs, prices=prices), redirect_stdout(output), patch(
+                    "gtnh_data.network_solver._unit_optimum", return_value=(runs, prices)):
+                _solver_main(payload)
+                messages = [json.loads(line) for line in output.getvalue().splitlines()]
+                self.assertEqual([row["type"] for row in messages], ["progress", "invalid_candidate", "summary"])
+                self.assertFalse(messages[-1]["complete"])
+                self.assertIn("solver_invalid_candidate", messages[-1]["limit_reasons"])
+
+    def test_equal_cost_routes_keep_order_across_support_exclusions(self):
+        records = [variant(name, [slot("feed", 1)], [("target", 1)], 3) for name in ("b", "c", "a")]
+        result = solve_network(records, target_id="target", allowed_feed_ids=["feed"])
+        self.assertEqual([s["executions"][0]["variant_id"] for s in result["solutions"]], ["b", "c", "a"])
+        self.assertTrue(result["search"]["complete"])
+
     def test_worker_rejects_candidate_with_unbalanced_forbidden_input(self):
         payload = {"constraints": [[[1, "1"]]], "target": ["1", "1"], "amount": "1",
                    "costs": ["1", "2"], "primary": None, "max_solutions": 3, "max_solves": 3}
         output = io.StringIO()
-        with patch("sympy.solvers.simplex.linprog", side_effect=[(-1, [1, 0]), (Fraction(-1, 2), [0, Fraction(1, 2)])]), redirect_stdout(output):
+        with patch("gtnh_data.network_solver._unit_optimum", side_effect=[
+                ([1, 0], [0, 1]), ([0, Fraction(1, 2)], [0, Fraction(1, 2)])]), redirect_stdout(output):
             _solver_main(payload)
         messages = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(sum(row["type"] == "solution" for row in messages), 1)

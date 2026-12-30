@@ -252,7 +252,7 @@ def _variant(process, selected, counts):
         accounting['inputs'][si]['choices'][choice['choice_index']].update(
             resource_id=choice['resource_id'], match={'mode': 'exact', 'nbt_sensitive': True})
     return {'variant_id': f'{pid}:v{index}', 'process_id': pid, 'process': accounting,
-            'selections': {str(si): c for si, c in enumerate(selected)}}
+            'selections': {str(si): dict(c) for si, c in enumerate(selected)}}
 
 
 def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_depth, max_processes,
@@ -382,7 +382,8 @@ def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_dep
     return {'snapshot_id': dataset.snapshot_id, 'target_id': target_id, 'allowed_feed_ids': sorted(feeds),
             'variants': variants, 'resources': resources, 'groups': groups,
             'processes': records,
-            'scope': scope or {}, 'tier_filter': tiers, 'exclusions': {'counts': counts, 'examples': examples,
+            'scope': {k: list(v) for k, v in (scope or {}).items()}, 'tier_filter': tiers,
+            'exclusions': {'counts': counts, 'examples': examples,
                 'count_semantics': 'Producer exclusions count records. Resource exclusions count candidate input-reference events'},
             'search': {'examined_processes': examined, 'processes': len(records), 'variants': len(variants),
                 'resources': len(resources), 'expansion_work': work, 'work_limit': work_limit,

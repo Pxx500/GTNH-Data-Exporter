@@ -477,35 +477,22 @@ class Dataset:
                      min_tier=None, max_tier=None, unknown_tier_policy='exclude',
                      max_solutions=8, max_solves=24, max_columns=128, max_rows=512,
                      timeout_seconds=10, start_stock=None, preferred_process_ids=None):
-        from .balance import ledger_json, quantity
-        from .network import solve_network
-        with self._connect() as connection:
-            if primary_feed_id is not None:
-                self._record(connection, 'resources', primary_feed_id)
-            if start_stock is not None:
-                if not isinstance(start_stock, dict):
-                    raise DatasetError('start_stock must map resource IDs to quantities')
-                self._resource_ids(connection, list(start_stock), 'start_stock')
+        from .network_planning import solve_discovery
+        if primary_feed_id is not None or start_stock is not None:
+            with self._connect() as connection:
+                if primary_feed_id is not None:
+                    self._record(connection, 'resources', primary_feed_id)
+                if start_stock is not None:
+                    if not isinstance(start_stock, dict):
+                        raise DatasetError('start_stock must map resource IDs to quantities')
+                    self._resource_ids(connection, list(start_stock), 'start_stock')
         discovery = self.discover_network(target_id, allowed_feed_ids=allowed_feed_ids, selections=selections,
             scope=scope, max_depth=max_depth, max_processes=max_processes, max_variants=max_variants,
             max_resources=max_resources, min_tier=min_tier, max_tier=max_tier,
             unknown_tier_policy=unknown_tier_policy, preferred_process_ids=preferred_process_ids)
-        try:
-            result = solve_network(discovery['variants'], target_id=target_id, target_amount=target_amount,
-                allowed_feed_ids=set(discovery['allowed_feed_ids']), primary_feed_id=primary_feed_id,
-                objective=objective, yield_mode=yield_mode, max_solutions=max_solutions, max_solves=max_solves,
-                max_columns=max_columns, max_rows=max_rows, timeout_seconds=timeout_seconds, start_stock=start_stock)
-            amount = quantity(target_amount)
-        except (ValueError, TypeError) as exc:
-            raise DatasetError(str(exc)) from exc
-        result.update(snapshot_id=self.snapshot_id, target_id=target_id, target_amount=amount,
-                      allowed_feed_ids=discovery['allowed_feed_ids'], primary_feed_id=primary_feed_id,
-                      discovery=discovery, coverage_complete=(discovery['coverage_complete'] and result['search']['complete']
-                                         and not result['exclusions']),
-                      execution_scope='stoichiometric_witness_not_machine_or_condition_certification')
-        if not result['coverage_complete'] and result['status'] == 'infeasible':
-            result['status'] = 'incomplete'
-        return ledger_json(result)
+        return solve_discovery(discovery, target_amount=target_amount, primary_feed_id=primary_feed_id,
+            objective=objective, yield_mode=yield_mode, max_solutions=max_solutions, max_solves=max_solves,
+            max_columns=max_columns, max_rows=max_rows, timeout_seconds=timeout_seconds, start_stock=start_stock)
 
     def plan_to_bases(self, target_id, *, profile_id, target_amount=1, selections=None,
                       objective='recipe_runs', yield_mode='guaranteed', max_depth=8,
@@ -513,37 +500,19 @@ class Dataset:
                       min_tier=None, max_tier=None, unknown_tier_policy='exclude',
                       max_solutions=8, max_solves=24, max_columns=128, max_rows=512,
                       timeout_seconds=10, start_stock=None):
+        from .network_planning import apply_boundary, base_requirement
         profile = self.get_boundary_profile(profile_id)['item']
-        from .balance import quantity, ledger_json
         if target_id in profile['base_resource_ids']:
-            try:
-                amount = quantity(target_amount)
-                if amount <= 0:
-                    raise ValueError('target_amount must be positive')
-            except ValueError as exc:
-                raise DatasetError(str(exc)) from exc
             with self._connect() as connection:
                 self._record(connection, 'resources', target_id)
-            return ledger_json({'snapshot_id': self.snapshot_id, 'target_id': target_id, 'target_amount': amount,
-                'status': 'complete', 'boundary': {'resource_id': target_id, 'amount': amount},
-                'base_requirements': {target_id: amount}, 'solutions': [], 'profile': profile,
-                'execution_scope': 'assumed_external_feed_boundary', 'coverage_complete': True})
+            return base_requirement(self.snapshot_id, profile, target_id, target_amount)
         result = self.plan_network(target_id, target_amount=target_amount,
             allowed_feed_ids=profile['base_resource_ids'], scope=profile['scope'], selections=selections,
             objective=objective, yield_mode=yield_mode, max_depth=max_depth, max_processes=max_processes,
             max_variants=max_variants, max_resources=max_resources, min_tier=min_tier, max_tier=max_tier,
             unknown_tier_policy=unknown_tier_policy, max_solutions=max_solutions, max_solves=max_solves,
             max_columns=max_columns, max_rows=max_rows, timeout_seconds=timeout_seconds, start_stock=start_stock)
-        result['profile'] = profile
-        bases = set(profile['base_resource_ids'])
-        for solution in result['solutions']:
-            stock = solution['startup']['required_start_stock']
-            unresolved = {id: amount for id, amount in stock.items() if id not in bases
-                          and quantity((start_stock or {}).get(id, 0)) < quantity(amount)}
-            solution['base_boundary'] = {'status': 'requires_startup' if unresolved else 'net_expanded',
-                'unresolved_startup': unresolved,
-                'semantics': 'Declared base feeds are assumptions. Ordered startup and presence remain separate'}
-        return result
+        return apply_boundary(result, profile, start_stock)
 
     def audit_energy(self, primary_feed_id, target_id, *, benchmark_process_id, target_amount=1,
                      profile_id=None, allowed_feed_ids=None, benchmark_selections=None,
@@ -552,58 +521,24 @@ class Dataset:
                      min_tier=None, max_tier=None, unknown_tier_policy='exclude',
                      max_solutions=8, max_solves=24, max_columns=128, max_rows=512,
                      timeout_seconds=10, start_stock=None):
-        from .balance import ledger_json, net_ledger, quantity
-        from .network import nominal_energy
+        from .network_planning import compare_energy, energy_benchmark
         scope = self._profile_scope(scope, profile_id)
         benchmark_selections = benchmark_selections or {}
         if not isinstance(benchmark_selections, dict):
             raise DatasetError('benchmark_selections must map input slots to selections')
-        benchmark_discovery = self.discover_network(target_id, allowed_feed_ids=[primary_feed_id] if allowed_feed_ids is None else allowed_feed_ids,
+        feeds = [primary_feed_id] if allowed_feed_ids is None else allowed_feed_ids
+        reference = self.discover_network(target_id, allowed_feed_ids=feeds,
             scope=scope, selections={benchmark_process_id: benchmark_selections},
             max_depth=1, max_processes=1, max_variants=1, preferred_process_ids=[benchmark_process_id])
-        variant = next((v for v in benchmark_discovery['variants'] if v['process_id'] == benchmark_process_id), None)
-        if variant is None:
-            detail = next((item.get('detail') for item in benchmark_discovery['exclusions']['examples']
-                           if item['id'] == benchmark_process_id and item['reason'] == 'unsupported_process'), None)
-            if detail:
-                raise DatasetError(detail)
-            raise DatasetError('Benchmark is not an executable target producer inside this scope')
-        try:
-            base = net_ledger({benchmark_process_id: variant['process']}, {benchmark_process_id: 1},
-                selections={benchmark_process_id: variant['selections']}, yield_mode=yield_mode)
-            energy, energy_reason = nominal_energy(variant['process'])
-            produced = base['net'].get(target_id, Fraction())
-            if base['status'] != 'complete' or produced <= 0 or energy is None or base['net'].get(primary_feed_id, Fraction()) >= 0:
-                raise DatasetError('Benchmark has no known positive net target, primary-feed consumption or nominal EU')
-            amount = quantity(target_amount)
-            runs = amount / produced
-            scaled = net_ledger({benchmark_process_id: variant['process']}, {benchmark_process_id: runs},
-                selections={benchmark_process_id: variant['selections']}, yield_mode=yield_mode)
-        except (ValueError, TypeError) as exc:
-            raise DatasetError(str(exc)) from exc
+        benchmark = energy_benchmark(reference, benchmark_process_id, primary_feed_id, target_amount, yield_mode)
         result = self.plan_network(target_id, target_amount=target_amount,
-            allowed_feed_ids=[primary_feed_id] if allowed_feed_ids is None else allowed_feed_ids,
+            allowed_feed_ids=feeds,
             primary_feed_id=primary_feed_id, scope=scope, selections=selections, objective='nominal_eu',
             yield_mode=yield_mode, max_depth=max_depth, max_processes=max_processes, max_variants=max_variants,
             max_resources=max_resources, min_tier=min_tier, max_tier=max_tier, unknown_tier_policy=unknown_tier_policy,
             max_solutions=max_solutions, max_solves=max_solves, max_columns=max_columns, max_rows=max_rows,
             timeout_seconds=timeout_seconds, start_stock=start_stock, preferred_process_ids=[benchmark_process_id])
-        baseline = energy * runs
-        result['benchmark'] = ledger_json({'process': benchmark_discovery['processes'][benchmark_process_id],
-            'selections': variant['selections'], 'runs': runs, 'ledger': scaled,
-            'energy': {'total_eu': baseline, 'eu_per_target': baseline / amount},
-            'cofeeds': {id: -v for id, v in scaled['net'].items() if v < 0 and id != primary_feed_id},
-            'coproducts': {id: v for id, v in scaled['net'].items() if v > 0 and id != target_id},
-            'comparison_scope': 'nominal_recipe_energy_without_container_or_coproduct_credit'})
-        for solution in result['solutions']:
-            total = solution['nominal_energy']['total_eu']
-            if total is None:
-                solution['savings'] = {'status': 'unknown'}
-            else:
-                delta = baseline - quantity(total)
-                solution['savings'] = ledger_json({'status': 'known', 'eu': delta,
-                    'fraction': delta / baseline, 'percent': 100 * delta / baseline})
-        return result
+        return compare_energy(result, benchmark)
 
     @staticmethod
     def _inventory_source_output(output):

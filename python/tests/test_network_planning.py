@@ -204,6 +204,26 @@ class NetworkPlanningTests(unittest.TestCase):
         self.assertFalse(limited['coverage_complete'])
         self.assertIn('candidate_variant_limit', limited['limit_reasons'])
 
+    def test_plan_keeps_discovery_independent_from_scope_variants_and_solution(self):
+        record = process('main', [slot(choice('a')), slot(choice('b'), choice('c'))], ['target'])
+        dataset = self.dataset([record], ['a', 'b', 'c', 'target'])
+        scope = {'excluded_namespaces': ['other']}
+        result = dataset.plan_network('target', allowed_feed_ids=['a', 'b', 'c'], scope=scope,
+                                      objective='recipe_runs', timeout_seconds=30)
+        discovery = result['discovery']
+        first, second = discovery['variants']
+        first['selections']['0']['resource_id'] = 'edited'
+        first['process']['inputs'].clear()
+        discovery['allowed_feed_ids'].clear()
+        scope['excluded_namespaces'].clear()
+        self.assertEqual(discovery['scope'], {'excluded_namespaces': ['other']})
+        self.assertEqual(result['allowed_feed_ids'], ['a', 'b', 'c'])
+        self.assertEqual(discovery['processes']['main'], record)
+        self.assertEqual(second['selections']['0']['resource_id'], 'a')
+        self.assertEqual(len(result['solutions']), 2)
+        for solution in result['solutions']:
+            self.assertEqual(solution['executions'][0]['selections']['0']['resource_id'], 'a')
+
     def test_selected_group_variant_preserves_quantity_and_raw_declaration(self):
         records = [process('main', [slot(choice('anchor', 'unified', group='g', amount=3))], ['target'])]
         records[0]['inputs'][0]['consumption_chance'] = {'numerator': 1, 'denominator': 2}
