@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import os
 import sqlite3
@@ -6,7 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
+from unittest.mock import patch
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -17,6 +20,46 @@ from .artifacts import choice, process, resource, slot, snapshot
 
 
 class SnapshotRegistryTests(unittest.TestCase):
+    @patch('gtnh_data.registry._HOT_SNAPSHOTS', 2)
+    def test_eviction_releases_idle_handles_and_preserves_live_trace_jobs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            registry = SnapshotRegistry(root / 'registry')
+            for name in ('first', 'second', 'third'):
+                source = Dataset.import_snapshot(snapshot(root / name, id=name,
+                    resources=[resource('a'), resource('b')],
+                    processes=[process('ab', [slot(choice('a'))], ['b'])]), root / f'{name}.sqlite')
+                registry.register_snapshot(database_path=str(source.path), name=name)
+            try:
+                first = registry.get('first')
+                cache = first._cache
+                started = first.start_trace_search(start_id='a', target_id='b', time_budget_seconds=.05)
+                idle = weakref.ref(registry.get('second'))
+                registry.get('first')
+                registry.get('third')
+                gc.collect()
+                self.assertIsNone(idle())
+                self.assertIs(registry.get('first')._cache, cache)
+                registry.get('third')
+                self.assertEqual(registry.get('second').get_resource('a')['item']['id'], 'a')
+                self.assertIsNot(first._cache, cache)
+                del first
+                gc.collect()
+                resumed = registry.get('first')
+                job_id = started['job_id']
+                self.assertEqual(resumed.get_trace_search(job_id)['job_id'], job_id)
+                worker = resumed._trace_jobs.worker
+                resumed.close_trace_search(job_id)
+                worker.join(timeout=5)
+                released = weakref.ref(resumed)
+                del resumed
+                registry.get('second')
+                registry.get('third')
+                gc.collect()
+                self.assertIsNone(released())
+            finally:
+                registry.shutdown_trace_searches()
+
     def test_partial_copy_does_not_claim_snapshot_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

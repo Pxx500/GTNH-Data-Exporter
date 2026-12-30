@@ -4,34 +4,29 @@ The canonical snapshot remains authoritative. Material names and output position
 are ordering hints, never matching predicates or proof of chemical conversion.
 """
 
-import json
 import copy
 import hashlib
+import json
 import math
 import os
 import sqlite3
 import tempfile
 import time
-from pathlib import Path
 from array import array
 from collections import deque
 from contextlib import closing
 from functools import lru_cache
-from heapq import heappop, heappush
+from heapq import heappush
+from pathlib import Path
 
+from .artifacts import DatasetError
 from .balance import quantity
-from .matching import choice_resources, consumes
+from .matching import choice_resources, consumes, match_key
+from .material_frontier import ExpansionQueue, Frontier
+from .material_returns import ReturnWindows
+from .material_scoring import MaterialScoring, material_comparison
 
 ANALYSIS_VERSION = 8
-
-_RECOVERY_FAMILIES = frozenset(('gregtech:gt.recipe.macerator', 'gregtech:gt.recipe.arcfurnace',
-                                'gregtech:gt.recipe.alloysmelter'))
-_DUST_FORMS = frozenset(('dust', 'dustSmall', 'dustTiny'))
-_SIMPLE_FORMS = frozenset(('dust', 'dustSmall', 'dustTiny', 'ingot', 'ingotHot', 'nugget',
-                         'plate', 'plateDouble', 'plateDense', 'foil', 'stick', 'stickLong',
-                         'gearGt', 'gearGtSmall', 'ring', 'bolt', 'screw', 'rotor', 'wireFine', 'frameGt', 'block'))
-_CRAFTED_FORMS = _SIMPLE_FORMS - _DUST_FORMS - {'ingot', 'ingotHot', 'nugget'}
-_RECOVERY_WEIGHT = 2
 
 
 def index_path(dataset, database=None):
@@ -86,27 +81,6 @@ def _declaration_basis(node):
         if _declaration_basis(component.get('material')) != 'structured_complete':
             return 'partial'
     return 'structured_complete'
-
-
-def material_comparison(left, right):
-    left_tokens, left_basis, left_form = left
-    right_tokens, right_basis, right_form = right
-    if left_tokens & right_tokens:
-        return 0
-    if not left_tokens or not right_tokens:
-        return 1
-    # Declaration completeness is evidence scope, not purity or atom provenance.
-    # Missing component trees do not establish disjoint composition for two
-    # intermediates of the same form (for example, two different dusts).
-    if ((left_basis == 'structured_complete' and right_basis in ('opaque', 'partial'))
-            or (right_basis == 'structured_complete' and left_basis in ('opaque', 'partial'))
-            or (left_basis == right_basis == 'opaque' and left_form == right_form)):
-        return 1
-    return 4
-
-
-def match_key(choice):
-    return json.dumps({'resource_id': choice.get('resource_id'), 'match': choice['match']}, sort_keys=True, separators=(',', ':'))
 
 
 def status(dataset):
@@ -336,7 +310,7 @@ def rebuild(dataset):
                 ('analysis_version', str(ANALYSIS_VERSION)), ('prepared_seconds', str(elapsed)),
                 ('counts', json.dumps(counts))])
         os.replace(temporary, path)
-        dataset._flow_distances = None
+        dataset._cache.distances = None
     finally:
         temporary.unlink(missing_ok=True)
     return dict(status(dataset), prepared_seconds=time.perf_counter() - before)
@@ -348,7 +322,8 @@ def _source_distances(dataset, connection, start_id, tier_filter, excluded, sear
     AND slots and required waypoints are relaxed only for this lower bound.
     Tiers and exclusions apply here as well as in concrete branch search.
     """
-    cached = getattr(dataset, '_flow_distances', None)
+    cache = dataset._cache
+    cached = cache.distances
     cache_key = start_id, tier_filter['min_tier'], tier_filter['max_tier'], tier_filter['unknown_tier_policy'], tuple(sorted(excluded))
     if cached is not None and cached[0] == cache_key:
         return cached[1], cached[2], 0, True
@@ -359,7 +334,8 @@ def _source_distances(dataset, connection, start_id, tier_filter, excluded, sear
     offsets = memoryview(payload('offsets')).cast('I')
     destinations = memoryview(payload('destinations')).cast('I')
     costs = payload('costs')
-    nodes = json.loads(payload('resource_nodes'))
+    # Node numbering is fixed within this immutable graph, even when the source changes
+    nodes = cached[2] if cached is not None else json.loads(payload('resource_nodes'))
     blocked = {nodes[rid] for rid in excluded}
     if tier_filter['active']:
         process_nodes = json.loads(payload('process_nodes'))
@@ -392,51 +368,24 @@ def _source_distances(dataset, connection, start_id, tier_filter, excluded, sear
                     queue.append(dest)
                 else:
                     queue.appendleft(dest)
-    dataset._flow_distances = cache_key, distances, nodes
+    cache.distances = cache_key, distances, nodes
     return distances, nodes, work, False
 
 
-class _Frontier:
-    """Defer dominated continuations until their representative fails a return proof."""
+class _ExpansionBudget:
+    """Charge work once against the global limit and its responsible search stage."""
 
-    def __init__(self):
-        self.best = {}
-        self.deferred = {}
-        self.rejected = set()
-        self.distinct_histories = False
+    def __init__(self, search, reasons):
+        self.search = search
+        self.reasons = reasons
 
-    def admit(self, key, entry):
-        if self.distinct_histories:
-            return True
-        score, _, resources, processes = entry
-        depth = len(processes)
-        frontier = self.best.setdefault(key, [])
-        for previous, length, history in frontier:
-            if previous <= score and length <= depth and history not in self.rejected:
-                self.deferred.setdefault(history, []).append(entry)
-                return False
-        frontier[:] = [(s, d, h) for s, d, h in frontier if not (score <= s and depth <= d)]
-        frontier.append((score, depth, (resources, processes)))
+    def charge(self, stage, units):
+        if self.search['expansion_work'] + units > self.search['work_limit']:
+            self.reasons.add('search_work_limit')
+            return False
+        self.search['expansion_work'] += units
+        stage['charged_work'] += units
         return True
-
-    def reopen(self, resources, processes, size):
-        # Only prefixes containing the closing recipe could have suppressed
-        # an alternative that avoids this return. The first two steps already
-        # distinguish that recipe in the state key.
-        for depth in range(len(processes) - size + 3, len(processes)):
-            history = resources[:depth + 1], processes[:depth]
-            self.rejected.add(history)
-            yield from self.deferred.pop(history, ())
-
-    def remaining_histories(self):
-        # A representative can also dead-end at a repeated item or recipe.
-        # Before proving absence, exhaust the suppressed histories without
-        # merging them again. The same work and state limits still apply.
-        self.distinct_histories = True
-        self.best.clear()
-        self.rejected.clear()
-        while self.deferred:
-            yield from self.deferred.popitem()[1]
 
 
 class _MaterialSearch:
@@ -480,7 +429,6 @@ class _MaterialSearch:
             self._active_start = None
 
     def advance(self, seconds):
-        from .dataset import DatasetError
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
             raise DatasetError('seconds must be positive and finite')
         if not self._closed and not self._finished:
@@ -508,7 +456,6 @@ class _MaterialSearch:
         return search
 
     def snapshot(self):
-        from .dataset import DatasetError
         if self._closed:
             raise DatasetError('Search is closed')
         if self._finished:
@@ -558,7 +505,6 @@ class _MaterialSearch:
 def begin_search(dataset, canonical, start_id, target_id, max_depth, max_processes, max_paths,
                  required, excluded, max_extra_steps, tier_filter, terminal_artifact_policy='allow', *, budget_multiplier=1):
     """Begin a same-thread continuation. The caller retains ownership of canonical."""
-    from .dataset import DatasetError
     if type(budget_multiplier) is not int or not 1 <= budget_multiplier <= 10:
         raise DatasetError('budget_multiplier must be an integer between 1 and 10')
     return _MaterialSearch((dataset, canonical, start_id, target_id, max_depth, max_processes, max_paths,
@@ -578,7 +524,6 @@ def find_paths(dataset, canonical, start_id, target_id, max_depth, max_processes
 
 def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, max_processes, max_paths,
                   required, excluded, max_extra_steps, tier_filter, terminal_artifact_policy, budget_multiplier):
-    from .dataset import DatasetError
     prepared_status = status(dataset)
     if prepared_status['status'] != 'ready':
         raise DatasetError('Prepared flow index is missing or incompatible. Run rebuild_flow_index to rebuild it')
@@ -587,17 +532,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
               'expansion_work': 0, 'work_limit': 100000 * budget_multiplier, 'enumeration_work': 0, 'enumeration_limit': 100000,
               'queued_states': 0, 'peak_queue': 0, 'truncated': False, 'prepared_index': prepared_status,
               'prepared_lookup_hits': 0, 'distance_pruned_states': 0, 'loaded_process_records': 0}
-    partial = {'created_cursors': 0, 'cursor_admissions': 0, 'cursor_resumes': 0, 'cursor_pops': 0,
-               'released_cursors': 0, 'candidate_validations': 0, 'sorted_candidates': 0,
-               'deferred_candidates': 0, 'peak_deferred_candidates': 0,
-               'retained_candidates': 0, 'peak_retained_candidates': 0}
-    search['partial_expansion'] = partial
-    recovery = {'policy': 'native_recycling_association_hint', 'weight': _RECOVERY_WEIGHT,
-                'recipe_family_source': 'prepared_process_metadata',
-                'recipe_family_lookups': 0, 'recipe_family_cache_hits': 0,
-                'resource_fact_lookups': 0, 'resource_fact_cache_hits': 0,
-                'penalty_evaluations': 0, 'penalized_evaluations': 0}
-    search['recovery_preference'] = recovery
+    MaterialScoring.initialize_metrics(search)
     classes = {'policy': 'snapshot_accepted_resource_effect_equivalence', 'prepared_slot_lookups': 0,
                'prepared_slot_rows': 0, 'class_assignment_work': 0, 'known_classes': 0, 'unresolved_jobs': 0,
                'target_jobs': 0, 'represented_classes': 0, 'represented_unresolved_jobs': 0, 'scheduler_job_decisions': 0,
@@ -605,37 +540,23 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                'unrepresented_class_rounds': 0, 'remaining_endpoint_rounds': 0, 'actual_job_turns': 0,
                'completed_witnesses_admitted_or_reused': 0, 'charged_work': 0}
     search['requirement_classes'] = classes
-    material_evidence = {'policy': 'native_declaration_basis', 'prepared_resource_lookups': 0,
-                         'comparisons': 0, 'uncertain_disjoint_comparisons': 0}
-    search['material_evidence'] = material_evidence
-    machine_preference = {'policy': 'deprioritize_primitive_blast_furnace', 'weight': 1,
-                          'scope': 'material_search_order_only'}
-    search['machine_preference'] = machine_preference
     incumbent = {'policy': 'provisional_material_candidate', 'reference_admitted': False,
                  'reference_retained': False, 'reference_replaced': False,
                  'resource_ids': [], 'process_ids': [], 'compatible_improvement_turns': 0, 'charged_work': 0}
     search['reference_candidate'] = incumbent
-    contribution = {'policy': 'reject_source_return_windows', 'scope': 'selected_spine_windows_ending_in_a_splitter',
-        'checked_windows': 0, 'rejected_continuations': 0, 'unknown_windows': 0, 'required_overrides': 0,
-        'cache_hits': 0, 'loaded_process_records': 0, 'matching_rows': 0, 'accounting_matching_rows': 0,
-        'cases': 0, 'charged_work': 0,
-        'non_returning_windows': 0, 'non_rejected_windows': 0,
-        'output_lookups': 0, 'output_cache_hits': 0, 'output_rows': 0,
-        'limits': {'cases_per_window': 16, 'matching_members_per_choice': 17, 'input_slots_per_window': 64}}
-    search['material_contribution'] = contribution
-    families, resource_facts = {}, {}
+    ReturnWindows.initialize_metrics(search)
     paths, reasons, branches = [], set(), []
+    queue = ExpansionQueue(search, reasons)
     terminal_categories = {}
     search['terminal_artifacts'] = dataset._terminal_artifact_search(terminal_artifact_policy)
     handle._state = route, paths, search, reasons
     yield 'initializing'
 
+    budget = _ExpansionBudget(search, reasons)
+
     def class_charge(counter, units=1):
-        if search['expansion_work'] + units > search['work_limit']:
-            reasons.add('search_work_limit')
+        if not budget.charge(classes, units):
             return False
-        search['expansion_work'] += units
-        classes['charged_work'] += units
         classes[counter] += units
         return True
     if required & excluded or start_id in excluded or target_id in excluded:
@@ -655,19 +576,6 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
         before = handle._clock()
         distances, nodes, distance_work, reused = yield from _source_distances(dataset, connection, start_id, tier_filter, excluded, search)
         search.update(distance_work=distance_work, distance_seconds=handle._clock() - before, distance_cache_hit=reused)
-        @lru_cache(maxsize=None)
-        def material_hint_for(rid):
-            material_evidence['prepared_resource_lookups'] += 1
-            tokens, basis = connection.execute('SELECT materials,material_basis FROM resources WHERE id=?', (rid,)).fetchone()
-            form = None
-            if basis == 'opaque':
-                kind, _, prefix, _ = resource_role(rid)
-                form = kind, prefix
-            return frozenset(json.loads(tokens)), basis, form
-
-        def material_for(rid):
-            return material_hint_for(rid)[0]
-
         examined, reverse, checked_tiers = set(), {}, set()
         handle._examined = examined
         connection.execute('CREATE TEMP TABLE distance(resource_id TEXT PRIMARY KEY,depth INTEGER)')
@@ -725,64 +633,11 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
             reverse[rid] = remaining, entries
             return entries
 
-        def recipe_family(pid):
-            if pid in families:
-                recovery['recipe_family_cache_hits'] += 1
-                return families[pid]
-            recovery['recipe_family_lookups'] += 1
-            families[pid] = connection.execute('SELECT family FROM processes WHERE id=?', (pid,)).fetchone()[0]
-            return families[pid]
-
-        def machine_order(pid):
-            family = recipe_family(pid)
-            return 0 if family == 'gregtech:gt.recipe.blastfurnace' else 2 if family == 'gregtech:gt.recipe.primitiveblastfurnace' else 1
-
-        def resource_role(rid):
-            if rid in resource_facts:
-                recovery['resource_fact_cache_hits'] += 1
-                return resource_facts[rid]
-            recovery['resource_fact_lookups'] += 1
-            resource_facts[rid] = tuple(canonical.execute('''SELECT json_extract(payload,'$.kind'),
-                json_extract(payload,'$.material_facts.association.primary.material.name'),
-                json_extract(payload,'$.material_facts.association.prefix'),
-                json_extract(payload,'$.material_facts.association.has_explicit_composition')
-                FROM records WHERE collection='resources' AND id=?''', (rid,)).fetchone())
-            return resource_facts[rid]
-
-        def recovery_penalty(pid, source, dest):
-            recovery['penalty_evaluations'] += 1
-            if recipe_family(pid) not in _RECOVERY_FAMILIES:
-                return 0
-            left_kind, left_material, left_form, explicit = resource_role(source)
-            right_kind, right_material, right_form, _ = resource_role(dest)
-            if left_kind != 'item' or right_kind != 'item' or right_material is None:
-                return 0
-            # Recycling composition describes the item, not the selected input's atom provenance.
-            composite = explicit == 1 and left_form is None and right_form in _SIMPLE_FORMS
-            crafted = (left_material is not None and left_material == right_material
-                       and left_form in _CRAFTED_FORMS and right_form in _DUST_FORMS)
-            if composite or crafted:
-                recovery['penalized_evaluations'] += 1
-                return _RECOVERY_WEIGHT
-            return 0
-
-        @lru_cache(maxsize=None)
-        def penalty(source, dest, position, pid):
-            left, right = material_hint_for(source), material_hint_for(dest)
-            discontinuity = material_comparison(left, right)
-            material_evidence['comparisons'] += 1
-            material_evidence['uncertain_disjoint_comparisons'] += int(
-                discontinuity == 1 and bool(left[0] and right[0]))
-            primitive_blast = recipe_family(pid) == 'gregtech:gt.recipe.primitiveblastfurnace'
-            return (discontinuity + (2 if position else 0) + recovery_penalty(pid, source, dest)
-                    + (machine_preference['weight'] if primitive_blast else 0))
-
-        source_materials = material_for(start_id)
         jobs = {}
         target_entries = [entry for entry in predecessors(target_id) if entry[2] != target_id]
         for pid, si, input_id, position in target_entries:
             key = pid, si
-            job = jobs.setdefault(key, {'pid': pid, 'slot': si, 'candidates': set(), 'heap': [], 'seen': _Frontier(), 'cursors': {}})
+            job = jobs.setdefault(key, {'pid': pid, 'slot': si, 'candidates': set(), 'heap': [], 'seen': Frontier(), 'cursors': {}})
             job['candidates'].add(input_id)
 
         handle._ordered = list(jobs.values())
@@ -808,210 +663,34 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
         distinct = len(known_classes) + classes['unresolved_jobs']
         distance_weight = 3 if len(jobs) > min(max_paths, distinct) else 0
         classes['remaining_hop_weight'] = distance_weight
+        scoring = MaterialScoring(canonical, connection, search, start_id, distance_weight)
         for pid, si, input_id, position in target_entries:
             job = jobs[pid, si]
             if distances[nodes[input_id]] + 1 > max_depth:
                 search['distance_pruned_states'] += 1
                 continue
-            score = penalty(input_id, target_id, position, pid) + distance_weight * distances[nodes[input_id]]
+            score = scoring.penalty(input_id, target_id, position, pid) + distance_weight * distances[nodes[input_id]]
             heappush(job['heap'], (score, 1 + distances[nodes[input_id]], (target_id, input_id), (pid,)))
             search['queued_states'] += 1
             search['peak_queue'] = max(search['peak_queue'], len(job['heap']))
 
         scope = max_depth
         reference_bounds = set()
-        window_cache, guard_records, guard_matches, output_resources = {}, {}, {}, {}
-        guard_work = {'cases': 0, 'matching_rows': 0}
-
-        def contribution_charge(units):
-            if search['expansion_work'] + units > search['work_limit']:
-                reasons.add('search_work_limit')
-                return False
-            search['expansion_work'] += units
-            contribution['charged_work'] += units
-            return True
-
-        def splitter(pid):
-            if pid in output_resources:
-                contribution['output_cache_hits'] += 1
-            else:
-                if not contribution_charge(1):
-                    return False
-                contribution['output_lookups'] += 1
-                ids = set()
-                for row in connection.execute('SELECT DISTINCT resource_id FROM outputs WHERE process_id=?', (pid,)):
-                    if not contribution_charge(1):
-                        return False
-                    contribution['output_rows'] += 1
-                    ids.add(row[0])
-                output_resources[pid] = frozenset(ids)
-            return len(output_resources[pid]) >= 2
-
-        def source_return_window(path):
-            """A resumable exact proof that the selected entry is returned rather than consumed."""
-            if not contribution_charge(1):
-                return False
-            key = tuple(path['process_ids']), tuple(path['resource_ids'])
-            if key in window_cache:
-                contribution['cache_hits'] += 1
-                return window_cache[key]
-            contribution['checked_windows'] += 1
-            pids, rids = path['process_ids'], path['resource_ids']
-            if required.intersection(rids[1:-1]):
-                contribution['required_overrides'] += 1
-                window_cache[key] = False
-                return False
-            if not splitter(pids[-1]):
-                contribution['non_returning_windows'] += 1
-                window_cache[key] = False
-                return False
-            # A missing exact entry-resource return makes the proposed rejection impossible.
-            if rids[0] not in output_resources[pids[-1]]:
-                contribution['non_returning_windows'] += 1
-                window_cache[key] = False
-                return False
-            yield 'material_contribution'
-            supported = True
-            for pid in pids:
-                if pid not in guard_records:
-                    if not contribution_charge(1):
-                        supported = False
-                        break
-                    guard_records[pid] = dataset._record(canonical, 'processes', pid)
-                    contribution['loaded_process_records'] += 1
-            records = [guard_records[pid] for pid in pids] if supported else []
-            slots = sum(len(record['inputs']) for record in records)
-            if (not supported or slots > contribution['limits']['input_slots_per_window']
-                    or any(len(slot['choices']) > 16 for record in records for slot in record['inputs'])
-                    or not all(dataset._fixed_material_effects(record) for record in records)):
-                supported = False
-            if supported:
-                for record in records:
-                    for slot in record['inputs']:
-                        for choice in slot['choices']:
-                            mk = match_key(choice)
-                            if mk not in guard_matches:
-                                if not contribution_charge(1):
-                                    supported = False
-                                    break
-                                ids = choice_resources(canonical, choice, limit=17)
-                                if not contribution_charge(len(ids)):
-                                    supported = False
-                                    break
-                                contribution['matching_rows'] += len(ids)
-                                guard_matches[mk] = tuple(ids)
-                            if len(guard_matches[mk]) > 16:
-                                supported = False
-                                break
-                        if not supported:
-                            break
-                    yield 'material_contribution'
-                    if not supported:
-                        break
-            rejected, checked = supported, 0
-            if rejected:
-                ids = set(rids)
-                for record in records:
-                    for slot in record['inputs']:
-                        for choice in slot['choices']:
-                            ids.update(guard_matches[match_key(choice)])
-                captured = {'processes': guard_records, 'resources': dict.fromkeys(ids), 'matching_candidates': guard_matches}
-                bounds = {'cases_per_window': 16, 'cases': search['work_limit'], 'matching_rows': search['work_limit']}
-                for kind, value in dataset._material_window_cases(path, captured, guard_work, bounds):
-                    if kind == 'work':
-                        if not contribution_charge(value):
-                            supported = rejected = False
-                            break
-                        yield 'material_contribution'
-                        continue
-                    if value is None:
-                        supported = rejected = False
-                        break
-                    checked += 1
-                    ledger = value['ledger']
-                    if ledger['net'].get(rids[0], 0) < 0:
-                        rejected = False
-                        break
-                rejected = rejected and checked > 0
-            contribution['cases'] = guard_work['cases']
-            contribution['accounting_matching_rows'] = guard_work['matching_rows']
-            if not supported or not checked:
-                contribution['unknown_windows'] += 1
-            elif not rejected:
-                contribution['non_rejected_windows'] += 1
-            window_cache[key] = rejected
-            return rejected
-
-        def release_cursor(job, cursor_id):
-            cursor = job['cursors'].pop(cursor_id)
-            partial['retained_candidates'] -= len(cursor['choices'])
-            partial['deferred_candidates'] -= len(cursor['choices']) - cursor['next']
-            partial['released_cursors'] += 1
-
-        def clear_job(job):
-            job['heap'].clear()
-            job.pop('seen', None)
-            for cursor_id in list(job['cursors']):
-                release_cursor(job, cursor_id)
-
-        def enqueue_cursor(job, cursor_id):
-            if search['queued_states'] >= search['state_limit']:
-                reasons.add('search_state_limit')
-                return False
-            cursor = job['cursors'][cursor_id]
-            score, bound, pid, input_id = cursor['choices'][cursor['next']]
-            if cursor['next']:
-                partial['cursor_resumes'] += 1
-            cursor['next'] += 1
-            # One heap entry is one concrete child. Deferred choices share the parent history.
-            heappush(job['heap'], (score, bound, cursor['resources'] + (input_id,),
-                                  cursor['processes'] + (pid,), cursor_id))
-            search['queued_states'] += 1
-            partial['cursor_admissions'] += 1
-            partial['deferred_candidates'] -= 1
-            search['peak_queue'] = max(search['peak_queue'], len(job['heap']))
-            return True
-
-        def requeue(job, alternatives):
-            for entry in alternatives:
-                if search['queued_states'] >= search['state_limit']:
-                    reasons.add('search_state_limit')
-                    return
-                heappush(job['heap'], entry)
-                search['queued_states'] += 1
-                search['peak_queue'] = max(search['peak_queue'], len(job['heap']))
+        returns = ReturnWindows(dataset, canonical, connection, required, budget)
 
         def advance(job):
             turns = 0
             while job['heap'] and turns < 64:
                 yield 'reference' if job.get('objective') == 'hops' else 'material'
-                entry = heappop(job['heap'])
-                score, _, rr, pp = entry[:4]
-                if len(entry) == 5:
-                    cursor_id = entry[4]
-                    cursor = job['cursors'][cursor_id]
-                    partial['cursor_pops'] += 1
-                    if cursor['next'] < len(cursor['choices']):
-                        enqueue_cursor(job, cursor_id)
-                    else:
-                        release_cursor(job, cursor_id)
+                entry = queue.pop(job)
+                score, _, rr, pp = entry
                 depth = len(pp)
                 turns += 1
                 search['examined_states'] += 1
-                rejected = False
-                # Every earlier splitter has already been read when expanding its state.
-                # Only assemble a longer ledger if the closing recipe can return this entry.
-                for size in range(2, depth + 1):
-                    if size > 3 and rr[-1] not in output_resources.get(pp[-size], ()):
-                        continue
-                    path = {'resource_ids': list(reversed(rr[-size-1:])), 'process_ids': list(reversed(pp[-size:]))}
-                    if (yield from source_return_window(path)):
-                        rejected = True
-                        break
-                if rejected:
-                    contribution['rejected_continuations'] += 1
+                size = yield from returns.rejected_size(rr, pp)
+                if size:
                     if size > 3 and rr[-1] != start_id:
-                        requeue(job, job['seen'].reopen(rr, pp, size))
+                        queue.requeue(job, job['seen'].reopen(rr, pp, size))
                     continue
                 if 'search_work_limit' in reasons:
                     return None
@@ -1022,62 +701,39 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                     continue
                 # Distinguish immediate and source returns eagerly. Longer intermediate
                 # returns invalidate dominance only when the ledger proves a return.
-                context = ()
-                if pp:
-                    splitter(pp[-1])
-                    for index, pid in enumerate(pp):
-                        outputs = output_resources.get(pid, ())
-                        if len(outputs) >= 2 and (index >= depth - 2 or start_id in outputs):
-                            context = pp[index:], rr[index:]
-                            break
+                context = returns.dominance_context(start_id, rr, pp)
                 key = (rid, frozenset(required & set(rr)), frozenset(rr) if required else None,
                        context)
-                if not job['seen'].admit(key, entry[:4]):
+                if not job['seen'].admit(key, entry):
                     continue
                 if depth >= scope:
                     if connection.execute('SELECT 1 FROM outputs WHERE resource_id=? LIMIT 1', (rid,)).fetchone():
                         reasons.add('depth')
                     continue
-                if job.get('objective') == 'hops':
+                reference_search = job.get('objective') == 'hops'
+                if reference_search:
                     reference_bounds.add((rid, scope - depth))
                 choices = []
                 for pid, _, input_id, position in predecessors(rid, scope - depth):
-                    partial['candidate_validations'] += 1
+                    queue.partial['candidate_validations'] += 1
                     if input_id in rr or pid in pp:
                         continue
                     if distances[nodes[input_id]] + depth + 1 > scope:
                         search['distance_pruned_states'] += 1
                         continue
-                    if job.get('objective') == 'hops':
-                        # Keep the minimum-hop bound primary. Among ties, prefer continuous
-                        # material transfers before a provisional path consumes the result slot.
-                        next_score = (depth + 1 + distances[nodes[input_id]],
-                                      score[1] + penalty(input_id, rid, position, pid))
-                    else:
-                        next_score = score + penalty(input_id, rid, position, pid)
-                        # Replace the parent's estimate so it is counted only once.
-                        next_score += distance_weight * (distances[nodes[input_id]] - distances[nodes[rid]])
-                        # Material overlap guides ties before a branch spends its budget.
-                        next_score += 0 if material_for(input_id) & source_materials else 1
-                    choices.append((next_score, depth + 1 + distances[nodes[input_id]], pid, input_id))
+                    choices.append(scoring.candidate(input_id, rid, position, pid,
+                                                     distances[nodes[input_id]], reference_search))
                 if choices:
-                    # Repeated AND slots retain one recipe witness and the same spine continuation.
-                    choices = sorted(set(choices), key=lambda child: (child[0], child[1], child[3], machine_order(child[2]), child[2]))
-                    cursor_id = partial['created_cursors']
-                    partial['created_cursors'] += 1
-                    partial['sorted_candidates'] += len(choices)
-                    partial['retained_candidates'] += len(choices)
-                    partial['deferred_candidates'] += len(choices)
-                    partial['peak_retained_candidates'] = max(partial['peak_retained_candidates'], partial['retained_candidates'])
-                    partial['peak_deferred_candidates'] = max(partial['peak_deferred_candidates'], partial['deferred_candidates'])
-                    job['cursors'][cursor_id] = {'resources': rr, 'processes': pp, 'choices': choices, 'next': 0}
-                    enqueue_cursor(job, cursor_id)
+                    choices = scoring.ordered_candidates(choices, reference_search)
+                    # Replace the parent's estimate with each child's distance exactly once
+                    base = score[1] if reference_search else score - distance_weight * distances[nodes[rid]]
+                    queue.defer(job, rr, pp, choices, base)
                 if reasons & {'search_work_limit', 'search_state_limit'}:
                     return None
             return None
 
         reference = {'heap': [((distances[nodes[target_id]], 0), 0, (target_id,), ())] if distances[nodes[target_id]] <= max_depth else [],
-                     'seen': _Frontier(), 'objective': 'hops', 'cursors': {}}
+                     'seen': Frontier(), 'objective': 'hops', 'cursors': {}}
         reference_path = None
         target_distance = distances[nodes[target_id]]
         if max_depth < target_distance < 0xffffffff:
@@ -1089,7 +745,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                 scope = min(max_depth, len(reference_path['process_ids']) + max_extra_steps)
                 break
             if not reference['heap'] and reference['seen'].deferred:
-                requeue(reference, reference['seen'].remaining_histories())
+                queue.requeue(reference, reference['seen'].remaining_histories())
         if reference_path is None and required and 'depth' not in reasons:
             for rid, remaining in reference_bounds:
                 rows = connection.execute('''SELECT DISTINCT o.process_id,p.tier,p.tier_status,m.resource_id
@@ -1107,13 +763,13 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                                    'depth_limit': scope}
         if reference_path is None and not reference['heap']:
             for job in jobs.values():
-                clear_job(job)
-        clear_job(reference)
+                queue.clear(job)
+        queue.clear(reference)
 
         # A primitive furnace must not settle a shared ingredient class before its electric alternative.
         def job_priority(job):
-            machine = machine_order(job['pid'])
-            disjoint = not any(material_for(rid) & source_materials for rid in job['candidates'])
+            machine = scoring.machine_order(job['pid'])
+            disjoint = not any(scoring.material_for(rid) & scoring.source_materials for rid in job['candidates'])
             if distance_weight:
                 nearest = min(distances[nodes[rid]] for rid in job['candidates'])
                 return machine, nearest, disjoint, job['pid'], job['slot']
@@ -1125,22 +781,14 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
         handle._ordered = ordered
         handle._signatures = signatures
 
-        def candidate_charge(units=1):
-            if search['expansion_work'] + units > search['work_limit']:
-                reasons.add('search_work_limit')
-                return False
-            search['expansion_work'] += units
-            incumbent['charged_work'] += units
-            return True
-
         def admit_candidate(path, *, reference=False):
             nonlocal admitted, provisional
-            if not candidate_charge(1 + len(path['resource_ids']) + len(path['process_ids'])):
+            if not budget.charge(incumbent, 1 + len(path['resource_ids']) + len(path['process_ids'])):
                 return False
             signature = tuple(path['process_ids']), tuple(path['resource_ids'])
             if signature in signatures:
                 covered = signatures[signature]['classes']
-                if not candidate_charge(len(covered)):
+                if not budget.charge(incumbent, len(covered)):
                     return False
                 settled_classes.update(covered)
                 if signature == provisional:
@@ -1149,10 +797,10 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                 return True
             score = 0
             for rid, dest, pid in zip(path['resource_ids'], path['resource_ids'][1:], path['process_ids']):
-                if not candidate_charge(2):
+                if not budget.charge(incumbent, 2):
                     return False
                 position = connection.execute('SELECT MIN(position) FROM outputs WHERE process_id=? AND resource_id=?', (pid, dest)).fetchone()[0]
-                score += penalty(rid, dest, position, pid)
+                score += scoring.penalty(rid, dest, position, pid)
             score = score, len(path['process_ids']), tuple(path['process_ids'])
             if not class_charge('completion_coverage_decisions', len(ordered)):
                 return False
@@ -1161,7 +809,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
             replacement = None
             if provisional is not None:
                 current = signatures[provisional]
-                if not candidate_charge(1 + len(covered) + len(current['classes'])):
+                if not budget.charge(incumbent, 1 + len(covered) + len(current['classes'])):
                     return False
                 if covered == current['classes']:
                     if score >= current['score']:
@@ -1172,13 +820,13 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                     replacement = provisional
             if replacement is None and len(paths) >= max_paths:
                 return True
-            if not candidate_charge(len(signatures) + 1):
+            if not budget.charge(incumbent, len(signatures) + 1):
                 return False
             retained = [value for key, value in signatures.items() if key != replacement]
             retained.append({'path': path, 'score': score, 'classes': covered})
             next_admitted, retained_classes = set(), set()
             for value in retained:
-                if not candidate_charge(len(value['path']['process_ids']) + len(value['classes'])):
+                if not budget.charge(incumbent, len(value['path']['process_ids']) + len(value['classes'])):
                     return False
                 next_admitted.update(value['path']['process_ids'])
                 retained_classes.update(value['classes'])
@@ -1260,7 +908,7 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
                     if 'search_work_limit' in reasons:
                         break
                     continue
-                clear_job(job)
+                queue.clear(job)
                 yield 'material'
                 if len(paths) >= max_paths and provisional is None:
                     break
@@ -1273,7 +921,6 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
 
 
 def path_details(dataset, paths, resources, processes, branches):
-    from .dataset import DatasetError
     details, categories, groups = [], {}, {}
     @lru_cache(maxsize=None)
     def material_hint_for(rid):

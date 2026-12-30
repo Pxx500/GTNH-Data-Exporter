@@ -21,8 +21,11 @@ def _search_words(value):
     return tuple(re.findall(r"[^\W_]+", _search_text(value)))
 
 
-def _deletions(word):
-    return {word, *(word[:index] + word[index + 1:] for index in range(len(word)))}
+def _anchors(word, length):
+    # With one insertion, deletion, substitution or adjacent swap, at least
+    # one end survives. Leave a middle character between the two anchors.
+    width = (length - 1) // 2
+    return (length, word[:width]), (length, word[-width:])
 
 
 def _one_edit(left, right):
@@ -42,12 +45,8 @@ def _vocabulary(connection):
     vocabulary = {}
     for word, in connection.execute("SELECT term FROM temp.resource_terms"):
         if 3 <= len(word) <= 64 and word.isalpha():
-            # FTS emits distinct terms. Most deletion keys can share one tuple per word.
-            single = (word,)
-            for key in _deletions(word):
-                previous = vocabulary.setdefault(key, single)
-                if previous is not single:
-                    vocabulary[key] = previous + single
+            for key in set(_anchors(word, len(word))):
+                vocabulary.setdefault(key, []).append(word)
     return vocabulary
 
 
@@ -71,8 +70,11 @@ class ResourceSearch:
         with self._lock:
             if self._vocabulary is None:
                 self._vocabulary = _vocabulary(connection)
-        candidates = set().union(*(self._vocabulary.get(key, ()) for key in _deletions(token)))
-        return {token} | {word for word in candidates if _one_edit(token, word)}
+        matches = {token}
+        for length in range(max(3, len(token) - 1), min(64, len(token) + 1) + 1):
+            for key in _anchors(token, length):
+                matches.update(word for word in self._vocabulary.get(key, ()) if _one_edit(token, word))
+        return matches
 
     def page_ids(self, connection, q, kind, clause, parameters, limit, offset):
         """Count and paginate on resource keys. Only text ranking needs display names from payloads."""

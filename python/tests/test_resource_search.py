@@ -1,8 +1,12 @@
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
+from itertools import product
 from pathlib import Path
 
 from gtnh_data import Dataset
+from gtnh_data.resource_search import ResourceSearch, _one_edit
 from .artifacts import resource, snapshot
 
 
@@ -30,6 +34,17 @@ class ResourceSearchTests(unittest.TestCase):
                 row.update(kind="fluid", metadata=None)
             records.append(row)
         self.dataset = Dataset.import_snapshot(snapshot(self.root / "snapshot", resources=records), self.root / "db.sqlite")
+
+    def test_typo_index_matches_exhaustive_one_edit_scan(self):
+        words = {"".join(chars) for length in range(3, 7) for chars in product("ab", repeat=length)}
+        words.update({"a" * 63, "a" * 64, "a" * 31 + "b" + "a" * 32, "a" * 32 + "b" + "a" * 31})
+        search = ResourceSearch()
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute("CREATE VIRTUAL TABLE search USING fts5(text)")
+            connection.executemany("INSERT INTO search VALUES(?)", ((word,) for word in words))
+            for token in words | {"abc", "cabba", "abacba"}:
+                expected = {token} | {word for word in words if _one_edit(token, word)}
+                self.assertEqual(search._alternatives(connection, token), expected, token)
 
     def test_all_shared_typo_candidates_survive_a_numeric_first_query(self):
         rows = [resource(word) for word in ('stone', 'stony', 'stoke', 'store', '123')]

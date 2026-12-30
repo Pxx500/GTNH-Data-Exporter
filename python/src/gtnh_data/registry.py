@@ -6,11 +6,18 @@ import sqlite3
 import tempfile
 import threading
 import uuid
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from .dataset import Dataset, DatasetError, _json
 from .flow_index import index_path
+from .snapshot_database import verify_copy
+
+
+# Retain a working set of captures, without limiting registrations or concurrent jobs
+_HOT_SNAPSHOTS = 8
 
 
 class SnapshotRegistry:
@@ -20,7 +27,8 @@ class SnapshotRegistry:
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / 'registry.sqlite'
-        self._datasets = {}
+        self._datasets = WeakValueDictionary()
+        self._recent = OrderedDict()
         self._lock = threading.Lock()
         with self._connect() as connection:
             connection.execute('CREATE TABLE IF NOT EXISTS snapshots ('
@@ -47,7 +55,8 @@ class SnapshotRegistry:
         if not isinstance(snapshot_id, str) or not snapshot_id:
             raise DatasetError('snapshot_id is required. Call list_snapshots to choose a capture')
         with self._lock:
-            if snapshot_id not in self._datasets:
+            dataset = self._datasets.get(snapshot_id)
+            if dataset is None:
                 with self._connect() as connection:
                     row = connection.execute('SELECT directory,manifest FROM snapshots WHERE snapshot_id=?',
                                              (snapshot_id,)).fetchone()
@@ -57,7 +66,13 @@ class SnapshotRegistry:
                 if dataset.snapshot_id != snapshot_id or dataset._manifest_json != row['manifest']:
                     raise DatasetError('Registered snapshot was replaced')
                 self._datasets[snapshot_id] = dataset
-            return self._datasets[snapshot_id]
+            self._recent[snapshot_id] = dataset
+            self._recent.move_to_end(snapshot_id)
+            if len(self._recent) > _HOT_SNAPSHOTS:
+                # A trace worker or caller may still own the handle. Never close its jobs.
+                _, evicted = self._recent.popitem(last=False)
+                evicted._discard_query_cache()
+            return dataset
 
     def compare_snapshots(self, *, snapshot_id, other_snapshot_id, output_id=None, process_ids=None,
                           path_resource_ids=None, limit=10):
@@ -111,13 +126,8 @@ class SnapshotRegistry:
                         raise DatasetError('Prepared flow index changed during registration')
                 status = copied.status()
                 manifest = status['manifest']
-                copied._validate_manifest(manifest)
-                for collection, count in status['counts'].items():
-                    if count != manifest['files'][collection + '.jsonl.gz']['records']:
-                        raise DatasetError(f'{collection}: record count mismatch in copied database')
                 with copied._connect() as connection:
-                    copied._validate_references(connection)
-                    copied._validate_lookup_counts(connection, status['counts'])
+                    verify_copy(connection, manifest, status['counts'])
                 pack = {key: value for key, value in manifest['pack'].items()
                         if value is None or isinstance(value, (str, int, float, bool))}
                 mods = manifest['pack'].get('mods', [])

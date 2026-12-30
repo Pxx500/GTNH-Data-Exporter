@@ -27,9 +27,7 @@ class TraceJobs:
         self.jobs = {}
         self.condition = threading.Condition()
         self.stopping = False
-        self.worker = threading.Thread(target=self._work, name='material-trace', daemon=True)
-        self.worker.start()
-        atexit.register(self.shutdown)
+        self.worker = None
 
     def _job(self, job_id):
         if not isinstance(job_id, str) or job_id not in self.jobs:
@@ -64,6 +62,11 @@ class TraceJobs:
                        request=dict(deepcopy(request), budget_multiplier=multiplier), _remaining=seconds,
                        _created=time.monotonic(), _touched=time.monotonic(), _pause=False, _close=False, _handle=None, _connection=None,
                        _context=None, _signature=None, _disposed=False)
+            if self.worker is None:
+                worker = threading.Thread(target=self._work, name='material-trace', daemon=True)
+                worker.start()
+                self.worker = worker
+                atexit.register(self.shutdown)
             self.jobs[job_id] = job
             answer = self._envelope(job)
             self.condition.notify_all()
@@ -120,8 +123,9 @@ class TraceJobs:
             for job in self.jobs.values():
                 job['_close'] = True
             self.condition.notify_all()
-        if threading.current_thread() is not self.worker:
-            self.worker.join()
+            worker = self.worker
+        if worker is not None and threading.current_thread() is not worker:
+            worker.join()
         atexit.unregister(self.shutdown)
 
     def _dispose(self, job):
@@ -153,7 +157,11 @@ class TraceJobs:
                             disposable.append(job)
                 running = next((job for job in self.jobs.values() if job['status'] == 'running'), None)
                 if running is None and not disposable:
-                    if self.stopping:
+                    # Only closed, disposed jobs can outlive their SQLite worker.
+                    # Release the process-wide reference so the registry can evict this dataset.
+                    if self.stopping or all(job['status'] == 'closed' for job in self.jobs.values()):
+                        atexit.unregister(self.shutdown)
+                        self.worker = None
                         return
                     self.condition.wait(timeout=30)
                     continue

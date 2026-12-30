@@ -2,7 +2,19 @@
 
 import gzip
 import hashlib
+import json
 import tempfile
+
+
+COLLECTIONS = ("resources", "groups", "processes", "sources", "environments", "coverage")
+
+
+class DatasetError(ValueError):
+    """An invalid artifact, query or snapshot reference."""
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
 
 
 def verified_lines(path, declaration):

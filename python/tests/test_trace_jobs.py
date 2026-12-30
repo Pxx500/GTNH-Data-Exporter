@@ -47,6 +47,18 @@ class TraceJobTests(unittest.TestCase):
         with self.assertRaises(DatasetError):
             self.dataset.continue_trace_search(final['job_id'])
 
+    def test_last_close_releases_worker_and_next_search_starts_a_new_one(self):
+        args = dict(start_id='start', target_id='target')
+        first = self.wait(self.dataset.start_trace_search(**args))
+        worker = self.dataset._trace_jobs.worker
+        self.dataset.close_trace_search(first['job_id'])
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.dataset.get_trace_search(first['job_id'])['status'], 'closed')
+        second = self.wait(self.dataset.start_trace_search(**args))
+        self.assertEqual(second['status'], 'finished')
+        self.assertEqual(first['result']['paths'], second['result']['paths'])
+
     def test_trace_defaults_are_retained_and_material_paths_can_reach_128_steps(self):
         defaults = self.wait(self.dataset.start_trace_search(start_id='start', target_id='target'))
         for field, value in [('max_depth', 64), ('max_processes', 5000), ('max_paths', 20),

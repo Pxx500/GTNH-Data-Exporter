@@ -1,6 +1,11 @@
 """Concrete ingredient predicates shared by search, planning and acquisition."""
 
+import json
 from fractions import Fraction
+
+
+def match_key(choice):
+    return json.dumps({'resource_id': choice.get('resource_id'), 'match': choice['match']}, sort_keys=True, separators=(',', ':'))
 
 
 def consumes(slot, choice):

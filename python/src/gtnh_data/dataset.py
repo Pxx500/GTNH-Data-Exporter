@@ -18,23 +18,26 @@ from heapq import heappop, heappush
 from itertools import product
 from pathlib import Path
 
-from .artifacts import verified_lines
+from .artifacts import COLLECTIONS, DatasetError, _json
 from .matching import accounting_key, choice_resources, consumes
 from .resource_search import ResourceSearch
+from .snapshot_database import build_database
+from .snapshot_validation import read_manifest
 
-COLLECTIONS = ("resources", "groups", "processes", "sources", "environments", "coverage")
 TRACE_DEFAULTS = {'max_depth': 64, 'max_processes': 5000, 'max_paths': 20, 'max_extra_steps': 64,
                   'time_budget_seconds': 60, 'budget_multiplier': 1}
 TRACE_LIMITS = {'max_depth': 128, 'max_processes': 5000, 'max_paths': 100, 'max_extra_steps': 128,
                 'time_budget_seconds': 60, 'budget_multiplier': 10}
 
 
-class DatasetError(ValueError):
-    """An invalid artifact, query or snapshot reference."""
+class _QueryCache:
+    """Disposable derived data. Active jobs and the snapshot binding live on Dataset."""
 
-
-def _json(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    def __init__(self):
+        self.resources = ResourceSearch()
+        self.acquisition = OrderedDict()
+        self.acquisition_lock = threading.Lock()
+        self.distances = None
 
 
 class Dataset:
@@ -42,11 +45,9 @@ class Dataset:
 
     def __init__(self, database: str | Path):
         self.path = Path(database).resolve()
-        self._resource_search = ResourceSearch()
+        self._cache = _QueryCache()
         self._trace_jobs = None
         self._trace_jobs_lock = threading.Lock()
-        self._acquisition_cache = OrderedDict()
-        self._acquisition_lock = threading.Lock()
         if not self.path.is_file():
             raise DatasetError(f"No imported dataset at {self.path}")
         with self._connect() as connection:
@@ -61,6 +62,10 @@ class Dataset:
             pack = manifest.get("pack")
             mods = pack.get("mods") if isinstance(pack, dict) else None
             self._manifest_mods = tuple(mod for mod in mods if isinstance(mod, dict)) if isinstance(mods, list) else ()
+
+    def _discard_query_cache(self):
+        # In-flight readers can finish using the previous cache without repopulating this one
+        self._cache = _QueryCache()
 
     def _unique_mod(self, mod_id):
         matches = [mod for mod in self._manifest_mods if mod.get('id') == mod_id]
@@ -85,16 +90,12 @@ class Dataset:
     def import_snapshot(cls, source: str | Path, database: str | Path) -> Dataset:
         from .flow_index import index_path
         source, database = Path(source).resolve(), Path(database).resolve()
-        try:
-            manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"), parse_constant=cls._invalid_constant)
-            cls._validate_manifest(manifest)
-        except (OSError, ValueError, TypeError) as exc:
-            raise DatasetError(f"Invalid manifest: {exc}") from exc
+        manifest = read_manifest(source)
         database.parent.mkdir(parents=True, exist_ok=True)
         try:
             with tempfile.TemporaryDirectory(prefix='.import-', dir=database.parent) as staging:
                 temporary = Path(staging) / database.name
-                cls._build_database(source, manifest, temporary)
+                build_database(source, manifest, temporary)
                 candidate = cls(temporary)
                 if candidate.rebuild_flow_index()['status'] != 'ready':
                     raise DatasetError('Prepared flow index failed verification')
@@ -105,28 +106,6 @@ class Dataset:
         except (OSError, ValueError, TypeError, sqlite3.Error, EOFError) as exc:
             raise DatasetError(f"Invalid snapshot: {exc}") from exc
         return cls(database)
-
-    @classmethod
-    def _build_database(cls, source, manifest, temporary):
-        connection = sqlite3.connect(temporary)
-        try:
-            cls._create_schema(connection)
-            connection.execute("INSERT INTO metadata VALUES('manifest',?)", (_json(manifest),))
-            for collection in COLLECTIONS:
-                filename = f"{collection}.jsonl.gz"
-                expected = manifest["files"][filename]
-                for count, line in verified_lines(source / filename, expected):
-                    try:
-                        record = json.loads(line, parse_constant=cls._invalid_constant)
-                        cls._validate_record(collection, record)
-                        cls._insert_record(connection, collection, record)
-                    except (ValueError, TypeError, KeyError, sqlite3.Error) as exc:
-                        raise DatasetError(f"{filename}:{count}: {exc}") from exc
-            cls._create_lookup_indexes(connection)
-            cls._validate_references(connection)
-            connection.commit()
-        finally:
-            connection.close()
 
     def flow_index_status(self):
         """Inspect the derived flow index without changing the canonical snapshot."""
@@ -140,359 +119,6 @@ class Dataset:
             return rebuild(self)
         except (OSError, sqlite3.Error) as exc:
             raise DatasetError(f'Cannot rebuild flow index: {exc}') from exc
-
-    @staticmethod
-    def _invalid_constant(value):
-        raise DatasetError(f"Non-finite JSON number: {value}")
-
-    @staticmethod
-    def _validate_manifest(manifest):
-        if not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
-            raise DatasetError("schema_version must be 1")
-        for key in ("snapshot_id", "created_at"):
-            if not isinstance(manifest.get(key), str) or not manifest[key]:
-                raise DatasetError(f"{key} must be a nonempty string")
-        for key in ("capture", "pack", "files"):
-            if not isinstance(manifest.get(key), dict):
-                raise DatasetError(f"{key} must be an object")
-        filenames = {f"{collection}.jsonl.gz" for collection in COLLECTIONS}
-        if set(manifest["files"]) != filenames:
-            raise DatasetError("files must describe exactly the six canonical gzip JSONL files")
-        for filename, descriptor in manifest["files"].items():
-            if not isinstance(descriptor, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(descriptor.get("sha256", ""))):
-                raise DatasetError(f"{filename}: invalid sha256")
-            count = descriptor.get("records")
-            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                raise DatasetError(f"{filename}: records must be a nonnegative integer")
-
-    @staticmethod
-    def _number(value, name, *, nullable=False, integer=False):
-        if value is None and nullable:
-            return
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or (integer and not isinstance(value, int)):
-            raise DatasetError(f"{name} must be a nonnegative {'integer' if integer else 'number'}")
-
-    @classmethod
-    def _chance(cls, value, name):
-        if value is None:
-            return
-        if not isinstance(value, dict) or "numerator" not in value or "denominator" not in value:
-            raise DatasetError(f"{name} must be a rational chance or null")
-        cls._number(value["numerator"], name, integer=True)
-        cls._number(value["denominator"], name, integer=True)
-        if value["denominator"] <= 0 or value["numerator"] > value["denominator"]:
-            raise DatasetError(f"{name} must be between zero and one")
-
-    @classmethod
-    def _nbt(cls, tag):
-        if tag is None:
-            return
-        if not isinstance(tag, dict) or "type" not in tag or "value" not in tag:
-            raise DatasetError("NBT must be a typed tag or null")
-        type, value = tag["type"], tag["value"]
-        if type == "compound":
-            if not isinstance(value, dict):
-                raise DatasetError("NBT compound value must be an object")
-            for child in value.values():
-                if child is None:
-                    raise DatasetError("NBT compound children must be typed tags")
-                cls._nbt(child)
-        elif type == "list":
-            if not isinstance(value, list):
-                raise DatasetError("NBT list value must be an array")
-            for child in value:
-                if child is None:
-                    raise DatasetError("NBT list children must be typed tags")
-                cls._nbt(child)
-        elif type in ("byte_array", "int_array", "long_array"):
-            if not isinstance(value, list) or any(isinstance(v, bool) or not isinstance(v, int) for v in value):
-                raise DatasetError("NBT numeric arrays must contain integers")
-        elif type == "string":
-            if not isinstance(value, str):
-                raise DatasetError("NBT string value must be a string")
-        elif type == "long":
-            if not isinstance(value, str) or not re.fullmatch(r"-?\d+", value):
-                raise DatasetError("NBT long value must be a decimal string")
-        elif type in ("byte", "short", "int"):
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise DatasetError("NBT integer tag value must be an integer")
-        elif type in ("float", "double"):
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                raise DatasetError("NBT floating tag value must be finite")
-        else:
-            raise DatasetError(f"Unsupported typed NBT tag: {type}")
-
-    @classmethod
-    def _validate_record(cls, collection, record):
-        fields = {
-            "resources": ("kind", "registry_name", "metadata", "nbt", "display_name", "provenance"),
-            "groups": ("kind", "name", "members", "provenance"),
-            "processes": ("family", "display_name", "inputs", "outputs", "duration_ticks", "eu_per_tick", "amperage", "executable", "conditions", "provenance"),
-            "sources": ("kind", "display_name", "outputs", "environment_ids", "status", "conditions", "parameters", "provenance"),
-            "environments": ("name", "dimension_id", "provider", "properties", "provenance"),
-            "coverage": ("domain", "status", "records", "reason", "provenance"),
-        }
-        if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]:
-            raise DatasetError("record id must be a nonempty string")
-        missing = [field for field in fields[collection] if field not in record]
-        if missing:
-            raise DatasetError(f"missing fields: {', '.join(missing)}")
-        if not isinstance(record["provenance"], dict):
-            raise DatasetError("provenance must be an object")
-        if collection == "resources":
-            if record["kind"] not in ("item", "fluid") or not isinstance(record["registry_name"], str) or not record["registry_name"]:
-                raise DatasetError("resource kind and registry_name are required")
-            metadata = record["metadata"]
-            if metadata is not None and (isinstance(metadata, bool) or not isinstance(metadata, int)):
-                raise DatasetError("metadata must be an integer or null")
-            if record["kind"] == "item" and metadata is None:
-                raise DatasetError("item metadata must be an integer")
-            cls._nbt(record["nbt"])
-        elif collection == "groups":
-            if not isinstance(record["members"], list) or any(not isinstance(id, str) or not id for id in record["members"]):
-                raise DatasetError("members must be resource IDs")
-        elif collection == "processes":
-            if not isinstance(record['family'], str) or not record['family']:
-                raise DatasetError('process family must be a nonempty string')
-            if record["executable"] not in (True, False, None) or (record["executable"] is not None and not isinstance(record["executable"], bool)):
-                raise DatasetError("executable must be boolean or null")
-            if not isinstance(record["conditions"], dict) or not isinstance(record["inputs"], list):
-                raise DatasetError("conditions must be an object and inputs must be an array")
-            for field in ("duration_ticks", "eu_per_tick", "amperage"):
-                cls._number(record[field], field, nullable=True)
-            for slot in record["inputs"]:
-                if not isinstance(slot, dict) or slot.get("role") not in ("consume", "presence", "tool") or not isinstance(slot.get("choices"), list) or not slot["choices"]:
-                    raise DatasetError("each input requires a role and nonempty choices")
-                cls._chance(slot.get("consumption_chance"), "consumption_chance")
-                for choice in slot["choices"]:
-                    if not isinstance(choice, dict) or not isinstance(choice.get("match"), dict):
-                        raise DatasetError("choice match must be an object")
-                    if "resource_id" not in choice or (choice["resource_id"] is not None and (not isinstance(choice["resource_id"], str) or not choice["resource_id"])):
-                        raise DatasetError("choice resource_id must be a nonempty ID or null")
-                    cls._number(choice.get("amount"), "choice amount")
-                    cls._chance(choice.get("consumption_chance"), "consumption_chance")
-                    match = choice["match"]
-                    if match.get("mode") not in ("exact", "wildcard", "ore_dict", "unified", "native_unknown"):
-                        raise DatasetError("unsupported match mode")
-                    if "group_id" in match and (not isinstance(match["group_id"], str) or not match["group_id"]):
-                        raise DatasetError("group_id must be a nonempty ID")
-                    if "nbt_sensitive" in match and not isinstance(match["nbt_sensitive"], bool):
-                        raise DatasetError("nbt_sensitive must be boolean")
-                    if match["mode"] in ("exact", "wildcard") and not isinstance(choice.get("resource_id"), str):
-                        raise DatasetError("exact/wildcard choices require resource_id")
-                    if match["mode"] == "ore_dict" and not isinstance(match.get("group_id"), str):
-                        raise DatasetError("ore_dict choices require group_id")
-        elif collection == "sources":
-            if record["status"] not in ("active", "conditional", "disabled", "unknown"):
-                raise DatasetError("invalid acquisition status")
-            if not isinstance(record["environment_ids"], list) or any(not isinstance(id, str) for id in record["environment_ids"]):
-                raise DatasetError("environment_ids must be an array of IDs")
-            if not isinstance(record["conditions"], dict) or not isinstance(record["parameters"], dict):
-                raise DatasetError("source conditions/parameters must be objects")
-        elif collection == "environments":
-            if record["dimension_id"] is not None and (isinstance(record["dimension_id"], bool) or not isinstance(record["dimension_id"], int)):
-                raise DatasetError("dimension_id must be an integer or null")
-            if record["provider"] is not None and not isinstance(record["provider"], str):
-                raise DatasetError("provider must be a string or null")
-            if not isinstance(record["properties"], dict):
-                raise DatasetError("environment properties must be an object")
-        elif collection == "coverage":
-            if record["status"] not in ("complete", "partial", "unsupported", "error"):
-                raise DatasetError("invalid coverage status")
-            cls._number(record["records"], "records", integer=True)
-        if collection in ("processes", "sources"):
-            if not isinstance(record["outputs"], list):
-                raise DatasetError("outputs must be an array")
-            for output in record["outputs"]:
-                if not isinstance(output, dict) or not isinstance(output.get("resource_id"), str):
-                    raise DatasetError("outputs require resource_id")
-                if collection == "processes" or "amount" in output:
-                    cls._number(output.get("amount"), "output amount", nullable=collection == "sources")
-                if collection == "processes" and "chance" not in output:
-                    raise DatasetError("process output chance is required, use null when unknown")
-                cls._chance(output.get("chance"), "output chance")
-        if collection == 'sources':
-            cls._validate_source_rule(record)
-
-    @classmethod
-    def _validate_source_rule(cls, source):
-        rule = source['parameters'].get('output_rule')
-        marked = any(output.get('resource_semantics') == 'mined_item_rule_candidate' for output in source['outputs'])
-        if 'output_rule' not in source['parameters']:
-            if marked:
-                raise DatasetError('Rule candidates require output_rule')
-            return
-        if not isinstance(rule, dict) or rule.get('kind') != 'gt_small_ore_fortune0' or type(rule.get('version')) is not int or rule['version'] != 1:
-            raise DatasetError('Unsupported source output_rule kind/version')
-        if source['kind'] != 'ore_mining' or source['status'] != 'conditional' or not source['conditions']:
-            raise DatasetError('Small ore rule requires a conditional ore_mining source with harvest conditions')
-        if rule.get('scope') != 'per_qualifying_native_base_harvest' or rule.get('evaluation_order') != ['primary', 'host']:
-            raise DatasetError('Invalid small ore rule scope/evaluation order')
-        for field in ('generated_source_id', 'generated_resource_id'):
-            if not isinstance(source['parameters'].get(field), str) or not source['parameters'][field]:
-                raise DatasetError(f'Small ore rule requires {field}')
-        primary = rule.get('primary')
-        if not isinstance(primary, dict) or primary.get('kind') != 'weighted_draws_with_replacement' or primary.get('empty_pool_behavior') != 'emit_nothing':
-            raise DatasetError('Invalid small ore primary draw rule')
-        for field in ('draw_count', 'total_weight'):
-            cls._number(primary.get(field), field, integer=True)
-        if primary['draw_count'] < 1 or type(primary.get('amount_per_draw')) is not int or primary['amount_per_draw'] != 1:
-            raise DatasetError('Small ore draws require positive draw_count and amount_per_draw 1')
-        candidates = primary.get('candidates')
-        if not isinstance(candidates, list):
-            raise DatasetError('Small ore primary candidates must be an array')
-        support, weight = set(), 0
-        for candidate in candidates:
-            if not isinstance(candidate, dict) or not isinstance(candidate.get('resource_id'), str) or not candidate['resource_id']:
-                raise DatasetError('Small ore candidates require resource IDs')
-            cls._number(candidate.get('weight'), 'candidate weight', integer=True)
-            if candidate['weight'] < 1 or candidate['resource_id'] in support:
-                raise DatasetError('Candidate weights must be positive, with distinct resolved resource IDs')
-            support.add(candidate['resource_id'])
-            weight += candidate['weight']
-        if weight != primary['total_weight']:
-            raise DatasetError('Small ore candidate weights must sum to total_weight')
-        host = rule.get('host')
-        if not isinstance(host, dict) or host.get('kind') != 'exclusive_choice' or not isinstance(host.get('outcomes'), list) or not host['outcomes']:
-            raise DatasetError('Invalid small ore exclusive host rule')
-
-        def probability(value):
-            if not isinstance(value, dict):
-                raise DatasetError('Host probability must be a rational chance')
-            cls._chance(value, 'host probability')
-            return Fraction(value['numerator'], value['denominator'])
-
-        expected = {'none': Fraction(2, 3), 'pure': Fraction(1, 9), 'impure': Fraction(2, 9)}
-        seen_cases, host_resources, total_probability = set(), set(), Fraction(0)
-        for outcome in host['outcomes']:
-            if not isinstance(outcome, dict) or not isinstance(outcome.get('native_cases'), list) or not outcome['native_cases']:
-                raise DatasetError('Host outcomes require native_cases')
-            cases, combined = set(), Fraction(0)
-            for native_case in outcome['native_cases']:
-                if not isinstance(native_case, dict) or not isinstance(native_case.get('case'), str) or native_case['case'] not in expected:
-                    raise DatasetError('Unknown small ore host case')
-                name = native_case['case']
-                if name in seen_cases or probability(native_case.get('probability')) != expected[name]:
-                    raise DatasetError('Host cases must appear once with their exact native probabilities')
-                seen_cases.add(name)
-                cases.add(name)
-                combined += expected[name]
-            outer = probability(outcome.get('probability'))
-            if outer != combined:
-                raise DatasetError('Host outcome probability must equal its native case probabilities')
-            total_probability += outer
-            outputs = outcome.get('outputs')
-            if not isinstance(outputs, list):
-                raise DatasetError('Host outcome outputs must be an array')
-            if 'none' in cases:
-                if cases != {'none'} or outputs:
-                    raise DatasetError('The no-dust host case must emit nothing')
-            else:
-                if len(outputs) != 1 or not isinstance(outputs[0], dict) or not isinstance(outputs[0].get('resource_id'), str) or not outputs[0]['resource_id']:
-                    raise DatasetError('Each dust host outcome requires one resource')
-                output = outputs[0]
-                if type(output.get('amount')) is not int or output['amount'] != 1 or output['resource_id'] in host_resources:
-                    raise DatasetError('Host dust amount must be 1 and equal dust identities must be grouped')
-                host_resources.add(output['resource_id'])
-                support.add(output['resource_id'])
-        if seen_cases != set(expected) or total_probability != 1:
-            raise DatasetError('Host outcomes must cover all native cases with total probability 1')
-        declared = [output['resource_id'] for output in source['outputs']]
-        if len(declared) != len(set(declared)) or set(declared) != support:
-            raise DatasetError('Small ore candidate outputs must exactly match the rule resource support')
-        if any(output.get('resource_semantics') != 'mined_item_rule_candidate' or 'amount' in output or 'chance' in output for output in source['outputs']):
-            raise DatasetError('Small ore candidate outputs require the rule marker without independent amount/chance')
-
-    @staticmethod
-    def _validate_references(connection):
-        checks = (
-            ("members", "resource_id", "resources"), ("inputs", "resource_id", "resources"),
-            ("inputs", "group_id", "groups"), ("outputs", "resource_id", "resources"),
-            ("source_outputs", "resource_id", "resources"), ("source_environments", "environment_id", "environments"),
-        )
-        for table, column, collection in checks:
-            row = connection.execute(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM records WHERE collection=? AND id={table}.{column}) LIMIT 1", (collection,)).fetchone()
-            if row is not None:
-                raise DatasetError(f"Unresolved {collection} reference: {row[0]}")
-        for row in connection.execute("SELECT payload FROM records WHERE collection='sources' AND json_extract(payload,'$.parameters.output_rule.kind')='gt_small_ore_fortune0'"):
-            source = json.loads(row[0])
-            for field, collection in (('generated_source_id', 'sources'), ('generated_resource_id', 'resources')):
-                id = source['parameters'][field]
-                if connection.execute('SELECT 1 FROM records WHERE collection=? AND id=?', (collection, id)).fetchone() is None:
-                    raise DatasetError(f'Unresolved {collection} reference: {id}')
-            for output in source['outputs']:
-                if connection.execute('SELECT kind FROM resources WHERE id=?', (output['resource_id'],)).fetchone()[0] != 'item':
-                    raise DatasetError('Small ore rule candidates must reference item resources')
-
-    @staticmethod
-    def _validate_lookup_counts(connection, counts):
-        """A missing lookup row leaves no dangling reference to detect."""
-        expected = {'resources': counts['resources'],
-                    'search': sum(counts[c] for c in ('resources', 'processes', 'environments'))}
-        for table, collection, field in (
-                ('members', 'groups', 'members'), ('outputs', 'processes', 'outputs'),
-                ('source_outputs', 'sources', 'outputs'), ('source_environments', 'sources', 'environment_ids')):
-            expected[table] = connection.execute(
-                'SELECT COALESCE(SUM(json_array_length(payload, ?)), 0) FROM records WHERE collection=?',
-                ('$.' + field, collection)).fetchone()[0]
-        expected['inputs'] = connection.execute("""
-            SELECT COALESCE(SUM(json_array_length(slot.value, '$.choices')), 0)
-            FROM records, json_each(records.payload, '$.inputs') AS slot WHERE collection='processes'
-        """).fetchone()[0]
-        for table, count in expected.items():
-            if connection.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] != count:
-                raise DatasetError(f'{table}: lookup row count mismatch in copied database')
-
-    @staticmethod
-    def _create_schema(connection):
-        connection.executescript("""
-            CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE records(collection TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection,id));
-            CREATE TABLE resources(id TEXT PRIMARY KEY, kind TEXT, registry_name TEXT, metadata INTEGER, nbt TEXT);
-            CREATE TABLE members(group_id TEXT, resource_id TEXT, PRIMARY KEY(group_id,resource_id));
-            CREATE TABLE inputs(process_id TEXT, slot INTEGER, choice INTEGER, resource_id TEXT, mode TEXT, group_id TEXT, role TEXT, nbt_sensitive INTEGER);
-            CREATE TABLE outputs(process_id TEXT, resource_id TEXT);
-            CREATE TABLE source_outputs(source_id TEXT, resource_id TEXT);
-            CREATE TABLE source_environments(source_id TEXT, environment_id TEXT);
-            CREATE VIRTUAL TABLE search USING fts5(collection UNINDEXED, id UNINDEXED, text);
-        """)
-
-    @staticmethod
-    def _create_lookup_indexes(connection):
-        # Build secondary indexes once after the bulk load, within the staging transaction
-        for statement in (
-            "CREATE INDEX resource_identity ON resources(kind,registry_name,metadata,nbt)",
-            "CREATE INDEX member_resource ON members(resource_id,group_id)",
-            "CREATE INDEX input_resource ON inputs(resource_id,process_id)",
-            "CREATE INDEX input_group ON inputs(group_id,process_id) WHERE group_id IS NOT NULL",
-            "CREATE INDEX input_process ON inputs(process_id)",
-            "CREATE INDEX output_resource ON outputs(resource_id,process_id)",
-            "CREATE INDEX source_resource ON source_outputs(resource_id,source_id)",
-            "CREATE INDEX source_environment ON source_environments(environment_id,source_id)",
-        ):
-            connection.execute(statement)
-
-    @staticmethod
-    def _insert_record(connection, collection, record):
-        id = record["id"]
-        connection.execute("INSERT INTO records VALUES(?,?,?)", (collection, id, _json(record)))
-        if collection == "resources":
-            connection.execute("INSERT INTO resources VALUES(?,?,?,?,?)", (id, record["kind"], record["registry_name"], record.get("metadata"), _json(record.get("nbt"))))
-        elif collection == "groups":
-            connection.executemany("INSERT INTO members VALUES(?,?)", ((id, member) for member in record["members"]))
-        elif collection == "processes":
-            for slot, input in enumerate(record["inputs"]):
-                for choice, entry in enumerate(input["choices"]):
-                    match = entry["match"]
-                    nbt_sensitive = match.get("nbt_sensitive", True if match["mode"] in ("exact", "wildcard") else None)
-                    connection.execute("INSERT INTO inputs VALUES(?,?,?,?,?,?,?,?)", (id, slot, choice, entry.get("resource_id"), match["mode"], match.get("group_id"), input["role"], nbt_sensitive))
-            connection.executemany("INSERT INTO outputs VALUES(?,?)", ((id, entry["resource_id"]) for entry in record["outputs"]))
-        elif collection == "sources":
-            connection.executemany("INSERT INTO source_outputs VALUES(?,?)", ((id, entry["resource_id"]) for entry in record["outputs"]))
-            connection.executemany("INSERT INTO source_environments VALUES(?,?)", ((id, entry) for entry in record["environment_ids"]))
-        if collection in ("resources", "processes", "environments"):
-            text = " ".join(str(record.get(key) or "") for key in ("id", "display_name", "registry_name", "name", "family", "provider"))
-            connection.execute("INSERT INTO search VALUES(?,?,?)", (collection, id, text))
 
     @staticmethod
     def _pagination(offset, limit):
@@ -622,7 +248,7 @@ class Dataset:
         scope = self._profile_scope(scope, profile_id)
         with self._connect() as connection:
             scoped_clause, scoped_values = self._scope_clause(connection, scope)
-            ids, total = self._resource_search.page_ids(connection, q, kind, scoped_clause, scoped_values, limit, offset)
+            ids, total = self._cache.resources.page_ids(connection, q, kind, scoped_clause, scoped_values, limit, offset)
             items = list(self._ordered_records(connection, 'resources', ids))
             page = {"snapshot_id": self.snapshot_id, "items": items, "total": total, "offset": offset, "limit": limit}
             return self._acquisition_page(connection, page, scope, scoped_clause, scoped_values, include_acquisition)
@@ -634,27 +260,28 @@ class Dataset:
         ids = [item['id'] for item in page['items']]
         scope_key = _json({key: sorted(set(values)) for key, values in (scope or {}).items() if values})
         facts = {}
-        with self._acquisition_lock:
+        cache = self._cache
+        with cache.acquisition_lock:
             for id in ids:
                 key = (scope_key, id)
-                if key in self._acquisition_cache:
-                    self._acquisition_cache.move_to_end(key)
-                    facts[id] = self._acquisition_cache[key]
+                if key in cache.acquisition:
+                    cache.acquisition.move_to_end(key)
+                    facts[id] = cache.acquisition[key]
         missing = [id for id in ids if id not in facts]
         if missing:
             excluded = self._excluded_resources(connection, scoped_clause, scoped_values)
             analysis = summarize_acquisition(connection, missing, snapshot_id=self.snapshot_id,
                 excluded_resources=excluded, excluded_families=set((scope or {}).get('excluded_family_ids', [])))
             facts.update(analysis['resources'])
-            with self._acquisition_lock:
+            with cache.acquisition_lock:
                 for id in missing:
                     fact = facts[id]
                     if not fact['provenance']['initial_processing']['limit_reasons']:
                         key = (scope_key, id)
-                        self._acquisition_cache[key] = fact
-                        self._acquisition_cache.move_to_end(key)
-                while len(self._acquisition_cache) > 1024:
-                    self._acquisition_cache.popitem(last=False)
+                        cache.acquisition[key] = fact
+                        cache.acquisition.move_to_end(key)
+                while len(cache.acquisition) > 1024:
+                    cache.acquisition.popitem(last=False)
         for item in page['items']:
             item['acquisition_analysis'] = deepcopy(facts[item['id']])
         return page
