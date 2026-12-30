@@ -31,6 +31,31 @@ class ResourceSearchTests(unittest.TestCase):
             records.append(row)
         self.dataset = Dataset.import_snapshot(snapshot(self.root / "snapshot", resources=records), self.root / "db.sqlite")
 
+    def test_all_shared_typo_candidates_survive_a_numeric_first_query(self):
+        rows = [resource(word) for word in ('stone', 'stony', 'stoke', 'store', '123')]
+        dataset = Dataset.import_snapshot(snapshot(self.root / "other", resources=rows), self.root / "other.sqlite")
+        self.assertEqual(dataset.find_resources(q="123")['total'], 1)
+        for q in ('stole', 'stoen', 'stne'):
+            result = dataset.find_resources(q=q, include_acquisition=False)
+            expected = {'stone', 'stoke', 'store'} if q == 'stole' else {'stone'}
+            self.assertEqual({row['id'] for row in result['items']}, expected)
+
+    def test_browse_and_ranked_pages_filter_before_counting_and_pagination(self):
+        scope = {'excluded_resource_ids': ['noise'], 'excluded_namespaces': ['gregtech']}
+        for q in ('', 'iron'):
+            with self.subTest(q=q):
+                options = dict(q=q, kind='item', scope=scope, include_acquisition=False)
+                result = self.dataset.find_resources(**options)
+                self.assertEqual(result['total'], 4)
+                self.assertEqual({row['id'] for row in result['items']},
+                                 {'a-broad', 'z-exact', 'z-variant', 'resource:iron-plate'})
+                page = self.dataset.find_resources(**options, offset=1, limit=2)
+                self.assertEqual(page['items'], result['items'][1:3])
+                empty = self.dataset.find_resources(**options, offset=4)
+                self.assertEqual((empty['items'], empty['total']), ([], 4))
+        fluid = self.dataset.find_resources(kind='fluid', scope=scope, include_acquisition=False)
+        self.assertEqual([row['id'] for row in fluid['items']], ['fluid'])
+
     def test_tolerant_autocomplete_preserves_ranked_pagination_and_variants(self):
         expected = {"a-broad", "z-exact", "z-variant", "registry-only", "resource:iron-plate"}
         typo = self.dataset.find_resources(q="iron pltae", limit=8)

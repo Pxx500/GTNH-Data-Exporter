@@ -1,6 +1,5 @@
 """Source-search evidence from one imported process declaration."""
 
-import json
 import re
 
 from .balance import _native_projection_model
@@ -36,13 +35,7 @@ def _artifact(dataset, owner, implementation, version):
     else:
         return {'status': 'unknown'}
     result = {'status': 'unknown', 'mod_id': mod_id, 'role': role}
-    mods = json.loads(dataset._manifest_json)['pack'].get('mods')
-    if not isinstance(mods, list):
-        return result
-    matches = [mod for mod in mods if isinstance(mod, dict) and mod.get('id') == mod_id]
-    if len(matches) != 1:
-        return result
-    mod = matches[0]
+    mod = dataset._unique_mod(mod_id)
     if (not isinstance(mod.get('source'), str) or not mod['source'].lower().endswith('.jar')
             or not isinstance(mod.get('version'), str) or not mod['version'].strip()
             or not isinstance(mod.get('sha256'), str) or not re.fullmatch('[0-9a-f]{64}', mod['sha256'])

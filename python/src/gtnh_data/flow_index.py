@@ -37,8 +37,7 @@ _RECOVERY_WEIGHT = 2
 def index_path(dataset, database=None):
     """The canonical database selects its own complete generation of the derived graph."""
     database = dataset.path if database is None else database
-    generation = hashlib.sha256(dataset._manifest_json.encode('utf-8')).hexdigest()[:32]
-    return database.with_name(f'{database.name}.{generation}.v{ANALYSIS_VERSION}.flow.sqlite')
+    return database.with_name(f'{database.name}.{dataset._generation}.v{ANALYSIS_VERSION}.flow.sqlite')
 
 
 def material_tokens(record):
@@ -126,6 +125,180 @@ def status(dataset):
         return dict(result, status='incompatible', reason=str(exc))
 
 
+def _resource_rows(dataset, source, counts):
+    for row in source.execute("SELECT id,payload FROM records WHERE collection='resources' ORDER BY id"):
+        record = json.loads(row['payload'])
+        basis = material_basis(record)
+        counts['material_basis'][basis] = counts['material_basis'].get(basis, 0) + 1
+        terminal = dataset._terminal_artifact_category(record)
+        counts['terminal_categories'][terminal] = counts['terminal_categories'].get(terminal, 0) + 1
+        counts['resources'] += 1
+        yield (row['id'], json.dumps(sorted(material_tokens(record))), basis, terminal)
+
+
+def _prepare_processes(dataset, source, prepared, counts):
+    matches, fingerprints = {}, {}
+    counts['unresolved_inputs'] = counts['unresolved_outputs'] = 0
+    process_rows, input_rows, output_rows, match_rows = [], [], [], []
+    pending_matches = {}
+
+    def flush():
+        prepared.executemany('INSERT INTO processes VALUES(?,?,?,?,?,?)', process_rows)
+        prepared.executemany('INSERT INTO inputs VALUES(?,?,?)', input_rows)
+        prepared.executemany('INSERT INTO outputs VALUES(?,?,?)', output_rows)
+        prepared.executemany('INSERT INTO matches VALUES(?,?)', match_rows)
+        process_rows.clear()
+        input_rows.clear()
+        output_rows.clear()
+        match_rows.clear()
+        pending_matches.clear()
+
+    def match_id(choice):
+        key = match_key(choice)
+        if key not in matches:
+            mid = len(matches)
+            matches[key] = mid
+            ids = choice_resources(source, choice)
+            first = len(match_rows)
+            match_rows.extend((mid, rid) for rid in ids)
+            pending_matches[mid] = first, len(match_rows)
+            counts['match_memberships'] += len(ids)
+        return matches[key]
+
+    def requirement_class(role, predicates):
+        effects = {}
+        for mid, effect in predicates:
+            if mid in pending_matches:
+                first, last = pending_matches[mid]
+                members = (match_rows[i][1] for i in range(first, last))
+            else:
+                members = (row[0] for row in prepared.execute('SELECT resource_id FROM matches WHERE match_id=?', (mid,)))
+            found = False
+            for rid in members:
+                counts['requirement_membership_visits'] += 1
+                effects.setdefault(rid, set()).add(effect)
+                found = True
+            if not found:
+                return None
+        if not effects:
+            return None
+        signature = json.dumps({'role': role, 'accepted_resource_effects': [
+            [rid, sorted(effects[rid])] for rid in sorted(effects)]}, sort_keys=True, separators=(',', ':'))
+        prepared.execute('INSERT OR IGNORE INTO requirement_classes(signature) VALUES(?)', (signature,))
+        return prepared.execute('SELECT id FROM requirement_classes WHERE signature=?', (signature,)).fetchone()[0]
+
+    # Match IDs are stable across flushes. Bound both the entry count and retained key size.
+    cached_class = lru_cache(maxsize=4096)(requirement_class)
+
+    def prepare_slot(slot):
+        predicates = []
+        slot_matches = set()
+        complete = True
+        for choice in slot['choices']:
+            match = choice['match']
+            if match['mode'] == 'native_unknown' or (match['mode'] in ('ore_dict', 'unified') and not match.get('group_id')):
+                complete = False
+                continue
+            mid = None
+            if consumes(slot, choice):
+                mid = match_id(choice)
+                slot_matches.add(mid)
+            if not complete:
+                continue
+            try:
+                amount = quantity(choice['amount'])
+                chance = quantity(choice.get('consumption_chance', slot.get('consumption_chance', 1)))
+            except (ValueError, TypeError):
+                complete = False
+                continue
+            if mid is not None:
+                sensitive = match.get('nbt_sensitive', match['mode'] not in ('ore_dict', 'unified'))
+                effect = (amount.numerator, amount.denominator, chance.numerator, chance.denominator, bool(sensitive))
+                predicates.append((mid, effect))
+        if not complete or not predicates:
+            return slot_matches, None
+        classify = cached_class if len(predicates) <= 32 else requirement_class
+        return slot_matches, classify(slot['role'], tuple(predicates))
+
+    for row in source.execute("SELECT id,payload FROM records WHERE collection='processes' ORDER BY id"):
+        record = json.loads(row['payload'])
+        captured = {key: value for key, value in record.items() if key != 'id'}
+        captured['provenance'] = {key: value for key, value in record['provenance'].items() if key != 'index'}
+        fingerprint = hashlib.sha256(json.dumps(captured, sort_keys=True, separators=(',', ':')).encode()).digest()
+        representative = fingerprints.setdefault(fingerprint, record['id'])
+        eligible = record['executable'] is not False and record['conditions'].get('dynamic_output') != 'unresolved'
+        if record['conditions'].get('dynamic_output') == 'unresolved':
+            counts['unresolved_outputs'] += 1
+        if record['conditions'].get('dynamic_inputs') == 'unresolved' or any(
+                choice['match']['mode'] == 'native_unknown' or
+                choice['match']['mode'] == 'unified' and not choice['match'].get('group_id')
+                for slot in record['inputs'] for choice in slot['choices']):
+            counts['unresolved_inputs'] += 1
+        declaration = dataset._recipe_tier(record)
+        process_rows.append((record['id'], representative, declaration['tier'], declaration['status'], int(eligible), record['family']))
+        counts['processes'] += 1
+        if representative == record['id'] and eligible:
+            for si, slot in enumerate(record['inputs']):
+                if slot['role'] != 'consume':
+                    continue
+                slot_matches, class_id = prepare_slot(slot)
+                input_rows.extend((record['id'], si, mid) for mid in sorted(slot_matches))
+                counts['inputs'] += len(slot_matches)
+                prepared.execute('INSERT INTO input_requirements VALUES(?,?,?,?)',
+                    (record['id'], si, class_id, 'complete' if class_id is not None else 'unresolved'))
+                counts['requirement_slots'] += 1
+                counts['unresolved_requirement_slots'] += int(class_id is None)
+            for oi, output in enumerate(record['outputs']):
+                if dataset._positive_output(output):
+                    output_rows.append((record['id'], output['resource_id'], oi))
+                    counts['outputs'] += 1
+        if len(process_rows) >= 2000:
+            flush()
+    flush()
+    counts['unique_matches'] = len(matches)
+    counts['requirement_classes'] = prepared.execute('SELECT COUNT(*) FROM requirement_classes').fetchone()[0]
+
+
+def _store_graph(prepared, counts):
+    """Pack resource -> match -> process -> resource arcs by source in encounter order."""
+    resources = {rid: i for i, (rid,) in enumerate(prepared.execute('SELECT id FROM resources ORDER BY id'))}
+    first_match = len(resources)
+    first_process = first_match + counts['unique_matches']
+    processes = {pid: first_process + i for i, (pid,) in
+                 enumerate(prepared.execute('SELECT id FROM processes WHERE id=representative ORDER BY id'))}
+    node_count = first_process + len(processes)
+    # Store each endpoint as a native index instead of retaining a Python tuple per edge
+    sources, targets = array('I'), array('I')
+    offsets = array('I', [0]) * (node_count + 1)
+
+    def edge(src, dest):
+        sources.append(src)
+        targets.append(dest)
+        offsets[src + 1] += 1
+
+    for mid, rid in prepared.execute('SELECT match_id,resource_id FROM matches'):
+        edge(resources[rid], first_match + mid)
+    for pid, mid in prepared.execute('SELECT DISTINCT process_id,match_id FROM inputs'):
+        edge(first_match + mid, processes[pid])
+    for pid, rid in prepared.execute('SELECT DISTINCT process_id,resource_id FROM outputs'):
+        edge(processes[pid], resources[rid])
+
+    for i in range(node_count):
+        offsets[i + 1] += offsets[i]
+    positions = array('I', offsets)
+    destinations, costs = array('I', [0]) * len(sources), bytearray(len(sources))
+    for src, dest in zip(sources, targets):
+        i = positions[src]
+        destinations[i] = dest
+        costs[i] = first_match <= src < first_process
+        positions[src] += 1
+    counts.update(graph_nodes=node_count, graph_arcs=len(sources))
+    prepared.executemany('INSERT INTO graph VALUES(?,?)', [('offsets', offsets),
+        ('destinations', destinations), ('costs', costs)])
+    for name, nodes in (('resource_nodes', resources), ('process_nodes', processes)):
+        prepared.execute('INSERT INTO graph VALUES(?,?)', (name, json.dumps(nodes).encode()))
+
+
 def rebuild(dataset):
     before = time.perf_counter()
     path = index_path(dataset)
@@ -148,121 +321,8 @@ def rebuild(dataset):
                 CREATE TABLE outputs(process_id TEXT,resource_id TEXT,position INTEGER);
                 CREATE TABLE graph(name TEXT PRIMARY KEY,payload BLOB NOT NULL);
             ''')
-            resources = []
-            for row in source.execute("SELECT id,payload FROM records WHERE collection='resources' ORDER BY id"):
-                record = json.loads(row['payload'])
-                basis = material_basis(record)
-                counts['material_basis'][basis] = counts['material_basis'].get(basis, 0) + 1
-                terminal = dataset._terminal_artifact_category(record)
-                counts['terminal_categories'][terminal] = counts['terminal_categories'].get(terminal, 0) + 1
-                resources.append((row['id'], json.dumps(sorted(material_tokens(record))), basis, terminal))
-            prepared.executemany('INSERT INTO resources VALUES(?,?,?,?)', resources)
-            counts['resources'] = len(resources)
-            del resources
-            matches, fingerprints = {}, {}
-            unresolved_inputs, unresolved_outputs = set(), set()
-            process_rows, input_rows, output_rows, match_rows = [], [], [], []
-            pending_matches = {}
-
-            def flush():
-                prepared.executemany('INSERT INTO processes VALUES(?,?,?,?,?,?)', process_rows)
-                prepared.executemany('INSERT INTO inputs VALUES(?,?,?)', input_rows)
-                prepared.executemany('INSERT INTO outputs VALUES(?,?,?)', output_rows)
-                prepared.executemany('INSERT INTO matches VALUES(?,?)', match_rows)
-                process_rows.clear()
-                input_rows.clear()
-                output_rows.clear()
-                match_rows.clear()
-                pending_matches.clear()
-
-            def requirement_class(slot):
-                effects = {}
-                for choice in slot['choices']:
-                    match = choice['match']
-                    if match['mode'] == 'native_unknown' or (match['mode'] in ('ore_dict', 'unified') and not match.get('group_id')):
-                        return None
-                    try:
-                        amount = quantity(choice['amount'])
-                        chance = quantity(choice.get('consumption_chance', slot.get('consumption_chance', 1)))
-                    except (ValueError, TypeError):
-                        return None
-                    if amount <= 0 or chance <= 0:
-                        continue
-                    mid = matches[match_key(choice)]
-                    if mid in pending_matches:
-                        first, last = pending_matches[mid]
-                        members = (match_rows[i][1] for i in range(first, last))
-                    else:
-                        members = (row[0] for row in prepared.execute('SELECT resource_id FROM matches WHERE match_id=?', (mid,)))
-                    sensitive = match.get('nbt_sensitive', match['mode'] not in ('ore_dict', 'unified'))
-                    effect = (amount.numerator, amount.denominator, chance.numerator, chance.denominator, bool(sensitive))
-                    found = False
-                    for rid in members:
-                        counts['requirement_membership_visits'] += 1
-                        effects.setdefault(rid, set()).add(effect)
-                        found = True
-                    if not found:
-                        return None
-                if not effects:
-                    return None
-                signature = json.dumps({'role': slot['role'], 'accepted_resource_effects': [
-                    [rid, sorted(effects[rid])] for rid in sorted(effects)]}, sort_keys=True, separators=(',', ':'))
-                prepared.execute('INSERT OR IGNORE INTO requirement_classes(signature) VALUES(?)', (signature,))
-                return prepared.execute('SELECT id FROM requirement_classes WHERE signature=?', (signature,)).fetchone()[0]
-
-            for row in source.execute("SELECT id,payload FROM records WHERE collection='processes' ORDER BY id"):
-                record = json.loads(row['payload'])
-                captured = {key: value for key, value in record.items() if key != 'id'}
-                captured['provenance'] = {key: value for key, value in record['provenance'].items() if key != 'index'}
-                fingerprint = hashlib.sha256(json.dumps(captured, sort_keys=True, separators=(',', ':')).encode()).digest()
-                representative = fingerprints.setdefault(fingerprint, record['id'])
-                eligible = record['executable'] is not False and record['conditions'].get('dynamic_output') != 'unresolved'
-                if record['conditions'].get('dynamic_output') == 'unresolved':
-                    unresolved_outputs.add(record['id'])
-                if record['conditions'].get('dynamic_inputs') == 'unresolved' or any(
-                        choice['match']['mode'] == 'native_unknown' or
-                        choice['match']['mode'] == 'unified' and not choice['match'].get('group_id')
-                        for slot in record['inputs'] for choice in slot['choices']):
-                    unresolved_inputs.add(record['id'])
-                declaration = dataset._recipe_tier(record)
-                process_rows.append((record['id'], representative, declaration['tier'], declaration['status'], int(eligible), record['family']))
-                counts['processes'] += 1
-                if representative == record['id'] and eligible:
-                    for si, slot in enumerate(record['inputs']):
-                        if slot['role'] != 'consume':
-                            continue
-                        slot_matches = set()
-                        for choice in slot['choices']:
-                            match = choice['match']
-                            if not consumes(slot, choice) or match['mode'] == 'native_unknown' or (
-                                    match['mode'] in ('ore_dict', 'unified') and not match.get('group_id')):
-                                continue
-                            key = match_key(choice)
-                            if key not in matches:
-                                mid = len(matches)
-                                matches[key] = mid
-                                ids = choice_resources(source, choice)
-                                first = len(match_rows)
-                                match_rows.extend((mid, rid) for rid in ids)
-                                pending_matches[mid] = first, len(match_rows)
-                                counts['match_memberships'] += len(ids)
-                            slot_matches.add(matches[key])
-                        input_rows.extend((record['id'], si, mid) for mid in sorted(slot_matches))
-                        counts['inputs'] += len(slot_matches)
-                        class_id = requirement_class(slot)
-                        prepared.execute('INSERT INTO input_requirements VALUES(?,?,?,?)',
-                            (record['id'], si, class_id, 'complete' if class_id is not None else 'unresolved'))
-                        counts['requirement_slots'] += 1
-                        counts['unresolved_requirement_slots'] += int(class_id is None)
-                    for oi, output in enumerate(record['outputs']):
-                        if dataset._positive_output(output):
-                            output_rows.append((record['id'], output['resource_id'], oi))
-                            counts['outputs'] += 1
-                if len(process_rows) >= 2000:
-                    flush()
-            flush()
-            counts['unique_matches'] = len(matches)
-            counts['requirement_classes'] = prepared.execute('SELECT COUNT(*) FROM requirement_classes').fetchone()[0]
+            prepared.executemany('INSERT INTO resources VALUES(?,?,?,?)', _resource_rows(dataset, source, counts))
+            _prepare_processes(dataset, source, prepared, counts)
             prepared.executescript('''
                 CREATE INDEX input_process ON inputs(process_id,slot);
                 CREATE INDEX output_resource ON outputs(resource_id,process_id);
@@ -270,34 +330,7 @@ def rebuild(dataset):
                 CREATE INDEX match_resource ON matches(resource_id,match_id);
                 CREATE INDEX process_representative ON processes(representative,id);
             ''')
-            resource_nodes = {rid: i for i, (rid,) in enumerate(prepared.execute('SELECT id FROM resources ORDER BY id'))}
-            process_nodes = {pid: len(resource_nodes) + len(matches) + i for i, (pid,) in
-                             enumerate(prepared.execute('SELECT id FROM processes WHERE id=representative ORDER BY id'))}
-            node_count = len(resource_nodes) + len(matches) + len(process_nodes)
-            links = []
-            links.extend((resource_nodes[rid], len(resource_nodes) + mid, 0)
-                         for mid, rid in prepared.execute('SELECT match_id,resource_id FROM matches'))
-            links.extend((len(resource_nodes) + mid, process_nodes[pid], 1)
-                         for pid, mid in prepared.execute('SELECT DISTINCT process_id,match_id FROM inputs'))
-            links.extend((process_nodes[pid], resource_nodes[rid], 0)
-                         for pid, rid in prepared.execute('SELECT DISTINCT process_id,resource_id FROM outputs'))
-            offsets = array('I', [0]) * (node_count + 1)
-            for src, _, _ in links:
-                offsets[src + 1] += 1
-            for i in range(node_count):
-                offsets[i + 1] += offsets[i]
-            positions = array('I', offsets)
-            destinations, costs = array('I', [0]) * len(links), bytearray(len(links))
-            for src, dest, cost in links:
-                i = positions[src]
-                destinations[i], costs[i] = dest, cost
-                positions[src] += 1
-            prepared.executemany('INSERT INTO graph VALUES(?,?)', [('offsets', offsets.tobytes()),
-                ('destinations', destinations.tobytes()), ('costs', bytes(costs)),
-                ('resource_nodes', json.dumps(resource_nodes).encode()),
-                ('process_nodes', json.dumps(process_nodes).encode())])
-            counts.update(graph_nodes=node_count, graph_arcs=len(links),
-                          unresolved_inputs=len(unresolved_inputs), unresolved_outputs=len(unresolved_outputs))
+            _store_graph(prepared, counts)
             elapsed = time.perf_counter() - before
             prepared.executemany('INSERT INTO metadata VALUES(?,?)', [('manifest', dataset._manifest_json),
                 ('analysis_version', str(ANALYSIS_VERSION)), ('prepared_seconds', str(elapsed)),
@@ -319,15 +352,17 @@ def _source_distances(dataset, connection, start_id, tier_filter, excluded, sear
     cache_key = start_id, tier_filter['min_tier'], tier_filter['max_tier'], tier_filter['unknown_tier_policy'], tuple(sorted(excluded))
     if cached is not None and cached[0] == cache_key:
         return cached[1], cached[2], 0, True
-    blobs = dict(connection.execute('SELECT name,payload FROM graph'))
-    offsets, destinations = array('I'), array('I')
-    offsets.frombytes(blobs['offsets'])
-    destinations.frombytes(blobs['destinations'])
-    costs = blobs['costs']
-    nodes = json.loads(blobs['resource_nodes'])
+
+    def payload(name):
+        return connection.execute('SELECT payload FROM graph WHERE name=?', (name,)).fetchone()[0]
+
+    offsets = memoryview(payload('offsets')).cast('I')
+    destinations = memoryview(payload('destinations')).cast('I')
+    costs = payload('costs')
+    nodes = json.loads(payload('resource_nodes'))
     blocked = {nodes[rid] for rid in excluded}
     if tier_filter['active']:
-        process_nodes = json.loads(blobs['process_nodes'])
+        process_nodes = json.loads(payload('process_nodes'))
         for pid, tier, tier_status in connection.execute('SELECT id,tier,tier_status FROM processes WHERE id=representative'):
             accepted = (tier_status == 'not_applicable' or tier is None and tier_filter['unknown_tier_policy'] == 'include' or
                         tier is not None and (tier_filter['min_tier'] is None or tier >= tier_filter['min_tier'])

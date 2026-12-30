@@ -10,11 +10,9 @@ import re
 import sqlite3
 import tempfile
 import threading
-import unicodedata
 from collections import Counter, OrderedDict, deque
 from copy import deepcopy
 from contextlib import contextmanager
-from functools import lru_cache
 from fractions import Fraction
 from heapq import heappop, heappush
 from itertools import product
@@ -22,6 +20,7 @@ from pathlib import Path
 
 from .artifacts import verified_lines
 from .matching import accounting_key, choice_resources, consumes
+from .resource_search import ResourceSearch
 
 COLLECTIONS = ("resources", "groups", "processes", "sources", "environments", "coverage")
 TRACE_DEFAULTS = {'max_depth': 64, 'max_processes': 5000, 'max_paths': 20, 'max_extra_steps': 64,
@@ -38,41 +37,14 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
 
 
-@lru_cache(maxsize=16384)
-def _search_text(value):
-    return "".join(char for char in unicodedata.normalize("NFD", value.lower()) if not unicodedata.combining(char))
-
-
-@lru_cache(maxsize=16384)
-def _search_words(value):
-    return tuple(re.findall(r"[^\W_]+", _search_text(value)))
-
-
-def _deletions(word):
-    return {word, *(word[:index] + word[index + 1:] for index in range(len(word)))}
-
-
-def _one_edit(left, right):
-    if abs(len(left) - len(right)) > 1:
-        return False
-    if len(left) == len(right):
-        mismatches = [index for index, pair in enumerate(zip(left, right)) if pair[0] != pair[1]]
-        return len(mismatches) <= 1 or (len(mismatches) == 2 and mismatches[1] == mismatches[0] + 1
-            and left[mismatches[0]] == right[mismatches[1]] and left[mismatches[1]] == right[mismatches[0]])
-    shorter, longer = sorted((left, right), key=len)
-    index = next((index for index, pair in enumerate(zip(shorter, longer)) if pair[0] != pair[1]), len(shorter))
-    return shorter[index:] == longer[index + 1:]
-
-
 class Dataset:
     """One snapshot, with a fresh read-only connection for every operation."""
 
     def __init__(self, database: str | Path):
         self.path = Path(database).resolve()
-        self._search_vocabulary = None
-        self._unification_preferences = None
-        self._search_lock = threading.Lock()
+        self._resource_search = ResourceSearch()
         self._trace_jobs = None
+        self._trace_jobs_lock = threading.Lock()
         self._acquisition_cache = OrderedDict()
         self._acquisition_lock = threading.Lock()
         if not self.path.is_file():
@@ -82,7 +54,17 @@ class Dataset:
             if row is None:
                 raise DatasetError("Database has no snapshot manifest")
             self._manifest_json = row[0]
-            self.snapshot_id = json.loads(row[0])["snapshot_id"]
+            manifest = json.loads(self._manifest_json)
+            self.snapshot_id = manifest["snapshot_id"]
+            self._generation = hashlib.sha256(self._manifest_json.encode('utf-8')).hexdigest()[:32]
+            # Keep mod evidence, but release the much larger configuration inventory
+            pack = manifest.get("pack")
+            mods = pack.get("mods") if isinstance(pack, dict) else None
+            self._manifest_mods = tuple(mod for mod in mods if isinstance(mod, dict)) if isinstance(mods, list) else ()
+
+    def _unique_mod(self, mod_id):
+        matches = [mod for mod in self._manifest_mods if mod.get('id') == mod_id]
+        return deepcopy(matches[0]) if len(matches) == 1 else {}
 
     @contextmanager
     def _connect(self):
@@ -140,6 +122,7 @@ class Dataset:
                         cls._insert_record(connection, collection, record)
                     except (ValueError, TypeError, KeyError, sqlite3.Error) as exc:
                         raise DatasetError(f"{filename}:{count}: {exc}") from exc
+            cls._create_lookup_indexes(connection)
             cls._validate_references(connection)
             connection.commit()
         finally:
@@ -466,21 +449,28 @@ class Dataset:
             CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE records(collection TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection,id));
             CREATE TABLE resources(id TEXT PRIMARY KEY, kind TEXT, registry_name TEXT, metadata INTEGER, nbt TEXT);
-            CREATE INDEX resource_identity ON resources(kind,registry_name,metadata,nbt);
             CREATE TABLE members(group_id TEXT, resource_id TEXT, PRIMARY KEY(group_id,resource_id));
-            CREATE INDEX member_resource ON members(resource_id,group_id);
             CREATE TABLE inputs(process_id TEXT, slot INTEGER, choice INTEGER, resource_id TEXT, mode TEXT, group_id TEXT, role TEXT, nbt_sensitive INTEGER);
-            CREATE INDEX input_resource ON inputs(resource_id,process_id);
-            CREATE INDEX input_group ON inputs(group_id,process_id);
-            CREATE INDEX input_process ON inputs(process_id);
             CREATE TABLE outputs(process_id TEXT, resource_id TEXT);
-            CREATE INDEX output_resource ON outputs(resource_id,process_id);
             CREATE TABLE source_outputs(source_id TEXT, resource_id TEXT);
-            CREATE INDEX source_resource ON source_outputs(resource_id,source_id);
             CREATE TABLE source_environments(source_id TEXT, environment_id TEXT);
-            CREATE INDEX source_environment ON source_environments(environment_id,source_id);
             CREATE VIRTUAL TABLE search USING fts5(collection UNINDEXED, id UNINDEXED, text);
         """)
+
+    @staticmethod
+    def _create_lookup_indexes(connection):
+        # Build secondary indexes once after the bulk load, within the staging transaction
+        for statement in (
+            "CREATE INDEX resource_identity ON resources(kind,registry_name,metadata,nbt)",
+            "CREATE INDEX member_resource ON members(resource_id,group_id)",
+            "CREATE INDEX input_resource ON inputs(resource_id,process_id)",
+            "CREATE INDEX input_group ON inputs(group_id,process_id) WHERE group_id IS NOT NULL",
+            "CREATE INDEX input_process ON inputs(process_id)",
+            "CREATE INDEX output_resource ON outputs(resource_id,process_id)",
+            "CREATE INDEX source_resource ON source_outputs(resource_id,source_id)",
+            "CREATE INDEX source_environment ON source_environments(environment_id,source_id)",
+        ):
+            connection.execute(statement)
 
     @staticmethod
     def _insert_record(connection, collection, record):
@@ -629,38 +619,12 @@ class Dataset:
         if not isinstance(include_acquisition, bool):
             raise DatasetError("include_acquisition must be boolean")
         self._pagination(offset, limit)
-        tokens = _search_words(q)
         scope = self._profile_scope(scope, profile_id)
         with self._connect() as connection:
             scoped_clause, scoped_values = self._scope_clause(connection, scope)
-            if not tokens:
-                clause = "json_extract(payload,'$.kind')=?" if kind else "1"
-                page = self._page(connection, "resources", clause + ' AND ' + scoped_clause,
-                    ((kind,) if kind else ()) + scoped_values, offset=offset, limit=limit)
-                return self._acquisition_page(connection, page, scope, scoped_clause, scoped_values, include_acquisition)
-            alternatives = self._resource_search_terms(connection, tokens)
-            expression = " AND ".join("(" + " OR ".join(f'"{word}"*' for word in sorted(words)) + ")" for words in alternatives)
-            clause = "search MATCH ? AND search.collection='resources'"
-            parameters = (expression,)
-            if kind:
-                clause += " AND resources.kind=?"
-                parameters += (kind,)
-            tables = "search JOIN resources ON resources.id=search.id JOIN records ON records.collection='resources' AND records.id=search.id"
-            clause += ' AND ' + re.sub(r'\bid\b', 'records.id', scoped_clause).replace('payload', 'records.payload')
-            parameters += scoped_values
-            total = connection.execute(f"SELECT COUNT(*) FROM {tables} WHERE {clause}", parameters).fetchone()[0]
-            connection.create_function("resource_search_rank", 4, self._resource_search_rank(q, tokens, alternatives), deterministic=True)
-            from .acquisition import acquisition_rank, unification_preferences
-            with self._search_lock:
-                if self._unification_preferences is None:
-                    self._unification_preferences = unification_preferences(connection)
-            connection.create_function('resource_acquisition_rank', 1,
-                lambda id: acquisition_rank(self._unification_preferences.get(id, {})), deterministic=True)
-            rows = connection.execute(f"""SELECT records.payload FROM {tables} WHERE {clause}
-                ORDER BY resource_search_rank(resources.id,resources.registry_name,json_extract(records.payload,'$.display_name'),search.text),resource_acquisition_rank(resources.id),resources.id
-                LIMIT ? OFFSET ?""", (*parameters, limit, offset))
-            page = {"snapshot_id": self.snapshot_id, "items": [json.loads(row[0]) for row in rows],
-                    "total": total, "offset": offset, "limit": limit}
+            ids, total = self._resource_search.page_ids(connection, q, kind, scoped_clause, scoped_values, limit, offset)
+            items = list(self._ordered_records(connection, 'resources', ids))
+            page = {"snapshot_id": self.snapshot_id, "items": items, "total": total, "offset": offset, "limit": limit}
             return self._acquisition_page(connection, page, scope, scoped_clause, scoped_values, include_acquisition)
 
     def _acquisition_page(self, connection, page, scope, scoped_clause, scoped_values, include_acquisition):
@@ -678,7 +642,7 @@ class Dataset:
                     facts[id] = self._acquisition_cache[key]
         missing = [id for id in ids if id not in facts]
         if missing:
-            excluded = {row[0] for row in connection.execute("SELECT id FROM records WHERE collection='resources' AND NOT (" + scoped_clause + ')', scoped_values)} if scoped_values else set()
+            excluded = self._excluded_resources(connection, scoped_clause, scoped_values)
             analysis = summarize_acquisition(connection, missing, snapshot_id=self.snapshot_id,
                 excluded_resources=excluded, excluded_families=set((scope or {}).get('excluded_family_ids', [])))
             facts.update(analysis['resources'])
@@ -702,7 +666,14 @@ class Dataset:
             scope = self.get_boundary_profile(profile_id)['item']['scope']
         return scope
 
+    @staticmethod
+    def _excluded_resources(connection, clause, values):
+        if not values:
+            return set()
+        return {row[0] for row in connection.execute("SELECT id FROM resources WHERE NOT (" + clause + ")", values)}
+
     def _scope_clause(self, connection, scope):
+        """Compile resource restrictions against the indexed resources projection."""
         keys = ('excluded_resource_ids', 'excluded_group_ids', 'excluded_namespaces', 'excluded_family_ids')
         if scope is None:
             scope = {}
@@ -720,16 +691,16 @@ class Dataset:
                 for entry in entries:
                     self._record(connection, 'resources', entry)
                 if entries:
-                    clauses.append('id NOT IN (SELECT value FROM json_each(?))')
+                    clauses.append('resources.id NOT IN (SELECT value FROM json_each(?))')
                     values += (_json(entries),)
             elif key == 'excluded_group_ids':
                 for entry in entries:
                     self._record(connection, 'groups', entry)
                 if entries:
-                    clauses.append('id NOT IN (SELECT resource_id FROM members WHERE group_id IN (SELECT value FROM json_each(?)))')
+                    clauses.append('resources.id NOT IN (SELECT resource_id FROM members WHERE group_id IN (SELECT value FROM json_each(?)))')
                     values += (_json(entries),)
             elif key == 'excluded_namespaces' and entries:
-                clauses.append("substr(json_extract(payload,'$.registry_name'),1,instr(json_extract(payload,'$.registry_name'),':')-1) NOT IN (SELECT value FROM json_each(?))")
+                clauses.append("substr(resources.registry_name,1,instr(resources.registry_name,':')-1) NOT IN (SELECT value FROM json_each(?))")
                 values += (_json(entries),)
         return ' AND '.join(clauses), values
 
@@ -819,8 +790,9 @@ class Dataset:
         with self._connect() as connection:
             feeds = self._resource_ids(connection, base_resource_ids, 'base_resource_ids')
             clause, values = self._scope_clause(connection, scope)
-            scoped = {row[0] for row in connection.execute("SELECT id FROM records WHERE collection='resources' AND " + clause, values)}
-            if not feeds <= scoped:
+            if values and feeds and connection.execute(
+                    "SELECT 1 FROM resources WHERE id IN (SELECT value FROM json_each(?)) AND NOT (" + clause + ") LIMIT 1",
+                    (_json(sorted(feeds)), *values)).fetchone():
                 raise DatasetError('Base resources must be inside the profile scope')
         return self._write_profile(profile_id, {'id': profile_id, 'name': name.strip(),
             'base_resource_ids': sorted(feeds), 'scope': scope or {},
@@ -864,8 +836,8 @@ class Dataset:
             if len(feeds | {target_id}) > max_resources:
                 raise DatasetError('max_resources must accommodate the target and all allowed feeds')
             clause, values = self._scope_clause(connection, scope)
-            allowed = {r[0] for r in connection.execute("SELECT id FROM records WHERE collection='resources' AND " + clause, values)}
-            if target_id not in allowed or not feeds <= allowed:
+            excluded_ids = self._excluded_resources(connection, clause, values)
+            if target_id in excluded_ids or not feeds.isdisjoint(excluded_ids):
                 raise DatasetError('Target and allowed feeds must be inside the analysis scope')
             for pid in selections:
                 self._record(connection, 'processes', pid)
@@ -909,7 +881,7 @@ class Dataset:
                     if not any(o['resource_id'] == rid and self._positive_output(o) for o in p['outputs']):
                         continue
                     checked.add(pid)
-                    if any(o['resource_id'] not in allowed for o in p['outputs']):
+                    if any(o['resource_id'] in excluded_ids for o in p['outputs']):
                         exclude('output_resource_scope', pid)
                         continue
                     issue = native_projection_issue(p)
@@ -944,7 +916,7 @@ class Dataset:
                             for concrete in choice_cache[key]:
                                 if requested is not None and concrete != requested['resource_id']:
                                     continue
-                                if concrete not in allowed:
+                                if concrete in excluded_ids:
                                     exclude('resource_scope', concrete)
                                     continue
                                 effect = accounting_key(slot, c, concrete)
@@ -1190,7 +1162,7 @@ class Dataset:
         known = set()
         with self._connect() as connection:
             clause, values = self._scope_clause(connection, scope)
-            excluded = {row[0] for row in connection.execute("SELECT id FROM records WHERE collection='resources' AND NOT (" + clause + ')', values)} if values else set()
+            excluded = self._excluded_resources(connection, clause, values)
             summary = summarize_acquisition(connection, [resource_id], snapshot_id=self.snapshot_id,
                 include_source_details=True, excluded_resources=excluded,
                 excluded_families=set((scope or {}).get('excluded_family_ids', [])))
@@ -1215,24 +1187,24 @@ class Dataset:
         scope = self._profile_scope(scope, profile_id)
         with self._connect() as connection:
             clause, values = self._scope_clause(connection, scope)
-            resource_rows = connection.execute("SELECT id,payload FROM records WHERE collection='resources' AND " + clause + ' ORDER BY id', values)
-            allowed = {row[0] for row in connection.execute("SELECT id FROM records WHERE collection='resources' AND " + clause, values)}
+            excluded_ids = self._excluded_resources(connection, clause, values)
+            resource_rows = connection.execute("SELECT id,payload FROM records WHERE collection='resources' ORDER BY id")
             excluded_groups = set((scope or {}).get('excluded_group_ids', []))
             families = (scope or {}).get('excluded_family_ids', [])
             family_clause = " AND json_extract(payload,'$.family') NOT IN (" + ','.join('?' for _ in families) + ')' if families else ''
             process_rows = connection.execute("SELECT payload FROM records WHERE collection='processes'" + family_clause
-                + " AND id NOT IN (SELECT process_id FROM outputs WHERE resource_id NOT IN (SELECT id FROM records WHERE collection='resources' AND "
+                + " AND id NOT IN (SELECT process_id FROM outputs WHERE resource_id NOT IN (SELECT id FROM resources WHERE "
                 + clause + ')) ORDER BY id', (*families, *values))
             def groups():
                 for row in connection.execute("SELECT id,payload FROM records WHERE collection='groups' ORDER BY id"):
                     if row['id'] in excluded_groups:
                         continue
                     group = json.loads(row['payload'])
-                    group['members'] = [id for id in group['members'] if id in allowed]
+                    group['members'] = [id for id in group['members'] if id not in excluded_ids]
                     group['membership_scope'] = 'analysis_resource_scope'
                     yield group
             try:
-                result = analyze_statistics((json.loads(row['payload']) for row in resource_rows), groups(),
+                result = analyze_statistics((json.loads(row['payload']) for row in resource_rows if row['id'] not in excluded_ids), groups(),
                     ({'process': p, 'recipe_tier': self._recipe_tier(p)} for p in (json.loads(row[0]) for row in process_rows)),
                     max_records=max_records, max_findings=max_findings,
                     max_signature_buckets=max_signature_buckets, timeout_seconds=timeout_seconds)
@@ -1243,52 +1215,6 @@ class Dataset:
         result.update(snapshot_id=self.snapshot_id, scope=scope or {})
         result['search']['scope_semantics'] = 'Resource catalog and group membership are scoped. Recipe families and all captured outputs are scoped. Raw input predicates remain unchanged'
         return ledger_json(result)
-
-    def _resource_search_terms(self, connection, tokens):
-        # The existing FTS index is authoritative. This temporary view leaves the imported database unchanged.
-        with self._search_lock:
-            if self._search_vocabulary is None:
-                connection.execute("CREATE VIRTUAL TABLE temp.resource_terms USING fts5vocab(main,search,row)")
-                vocabulary = {}
-                for row in connection.execute("SELECT term FROM temp.resource_terms"):
-                    word = row[0]
-                    if 3 <= len(word) <= 64 and word.isalpha():
-                        for deletion in _deletions(word):
-                            vocabulary.setdefault(deletion, set()).add(word)
-                self._search_vocabulary = vocabulary
-        alternatives = []
-        for token in tokens:
-            words = {token}
-            if 3 <= len(token) <= 64 and token.isalpha():
-                candidates = set().union(*(self._search_vocabulary.get(deletion, ()) for deletion in _deletions(token)))
-                words.update(word for word in candidates if _one_edit(token, word))
-            alternatives.append(words)
-        return alternatives
-
-    @staticmethod
-    def _resource_search_rank(q, tokens, alternatives):
-        literal = _search_text(q.strip())
-
-        def rank(id, registry, display, text):
-            display = display or ""
-            display_words = _search_words(display)
-            if literal == _search_text(id):
-                return 0
-            if literal == _search_text(registry):
-                return 1
-            if tokens == display_words:
-                return 2
-            if sorted(tokens) == sorted(display_words):
-                return 3
-            words = _search_words(text)
-            costs = [min((0 if word == token else 1 if word.startswith(token) else 2
-                for word in words if any(word.startswith(alternative) for alternative in choices)), default=3)
-                for token, choices in zip(tokens, alternatives)]
-            tier = 4 if max(costs) == 0 else 5 if max(costs) == 1 else 6
-            in_display = all(any(word.startswith(alternative) for word in display_words for alternative in choices) for choices in alternatives)
-            return tier * 1000000 + costs.count(2) * 10000 + (0 if in_display else 1000) + costs.count(1) * 100 + min(len(display_words), 99)
-
-        return rank
 
     def _using_clause(self, connection, resource_id):
         self._record(connection, "resources", resource_id)
@@ -2224,12 +2150,8 @@ class Dataset:
         acquisition_changed = False
         evidence = None
         if mining_paths:
-            matching = []
-            for mod in json.loads(self._manifest_json)['pack']['mods']:
-                acquisition_visits['manifest_mods'] += 1
-                if mod['id'] == 'gtnhintergalactic':
-                    matching.append(mod)
-            cohort = matching[0] if len(matching) == 1 else {}
+            acquisition_visits['manifest_mods'] = len(self._manifest_mods)
+            cohort = self._unique_mod('gtnhintergalactic')
             verified = (isinstance(cohort.get('source'), str) and bool(cohort['source'])
                         and isinstance(cohort.get('sha256'), str)
                         and re.fullmatch(r'[0-9a-f]{64}', cohort['sha256']) is not None)
@@ -2802,7 +2724,7 @@ class Dataset:
             raise DatasetError('Progressive trace searches require path_selection=material')
         with self._connect() as connection:
             self._trace_context(connection, request)
-        with self._search_lock:
+        with self._trace_jobs_lock:
             if self._trace_jobs is None:
                 self._trace_jobs = TraceJobs(self)
             jobs = self._trace_jobs

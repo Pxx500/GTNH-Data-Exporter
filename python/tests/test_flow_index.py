@@ -342,6 +342,24 @@ class FlowIndexTests(unittest.TestCase):
                 self.assertEqual(returned[recipe['id']], recipe)
             self.assertEqual(result['search']['requirement_classes']['known_classes'], 2)
 
+    def test_cached_classes_share_identical_slots_but_preserve_unknown_alternatives(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rows = [material(id, 'Metal') for id in ('feed', 'target')]
+            unknown = choice(None, 'native_unknown')
+            slots = [slot(choice('feed')), slot(choice('feed')), slot(choice('feed', amount=2)),
+                     slot(unknown, choice('feed')), slot(choice('feed'), unknown)]
+            recipe = process('p', slots, ['target'])
+            dataset = Dataset.import_snapshot(snapshot(root / 'capture', resources=rows, processes=[recipe]), root / 'index.sqlite')
+            counts = dataset.flow_index_status()['counts']
+            self.assertEqual(counts['requirement_membership_visits'], 2)
+            self.assertEqual(counts['requirement_classes'], 2)
+            self.assertEqual(counts['unresolved_requirement_slots'], 2)
+            self.assertEqual(counts['inputs'], 5)
+            with closing(sqlite3.connect(flow_index.index_path(dataset))) as conn:
+                graph = dict(conn.execute('SELECT name,payload FROM graph'))
+            self.assertEqual(sorted(graph['costs']), [0, 0, 1])
+
     def test_requirement_classes_reuse_matcher_memberships_across_preparation_batches(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

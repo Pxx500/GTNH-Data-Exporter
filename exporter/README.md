@@ -30,11 +30,13 @@ exact decimal string.
 Run Gradle only through the agreed Context Mode runner. This module uses
 GTNHGradle settings convention 2.0.19 and wrapper 9.2.1. The local init script
 provides the full-pack task from Pxx500GTNHGradle. A Java 25 override is needed
-for that local plugin. It does not change the system Java installation.
+for that local plugin. Set `$jdk25` to an installed JDK 25 directory. This
+override leaves the system Java installation unchanged.
 
 ```powershell
-.\gradlew.bat '-Dorg.gradle.java.home=C:\Program Files\Java\jdk-25.0.4.1' test build --no-daemon
-.\gradlew.bat '-Dorg.gradle.java.home=C:\Program Files\Java\jdk-25.0.4.1' runFullPack -PdataAutorun=true '-PdataOutputDir=C:\absolute\new-snapshot-directory'
+$jdk25 = 'C:\path\to\jdk-25'
+.\gradlew.bat "-Dorg.gradle.java.home=$jdk25" test build --no-daemon
+.\gradlew.bat "-Dorg.gradle.java.home=$jdk25" runFullPack -PdataAutorun=true '-PdataOutputDir=C:\absolute\new-snapshot-directory'
 ```
 
 Ordinary `runFullPack` does not activate capture. A JVM caller can instead set

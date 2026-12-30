@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from gtnh_data import Dataset, DatasetError
-from gtnh_data.acquisition import acquisition_rank, analyze_grounding, summarize_acquisition, unification_preferences
+from gtnh_data.acquisition import acquisition_rank, analyze_grounding, summarize_acquisition, unification_preferences, unification_ranks
 from .artifacts import choice, process, resource, slot, snapshot
 
 
@@ -61,6 +61,21 @@ class AcquisitionTests(unittest.TestCase):
         self.assertFalse(summary['resources']['legacy']['acquisition']['obtainable_proven'])
         self.assertEqual(summary['coverage']['status_counts'], {'unsupported': 1})
         self.assertEqual(summary['coverage']['unsupported'][0]['id'], 'other-acquisition')
+
+    def test_compact_ranks_agree_with_page_evidence_for_repeated_and_conflicting_anchors(self):
+        groups = [{'id': f'group:{i}', 'kind': 'unified', 'name': anchor, 'members': members,
+                   'provenance': {'owner': 'GTOreDictUnificator.getNonUnifiedStacks'}}
+                  for i, (anchor, members) in enumerate([
+                      ('a', ['a', 'other', 'alias', 'wild', 'tagged']), ('b', ['other']), ('a', ['other', 'alias'])])]
+        rows = [resource(rid) for rid in ('a', 'b', 'alias', 'other')]
+        rows.extend([resource('wild', metadata=32767), resource('tagged', nbt={'type': 'int', 'value': 1})])
+        dataset = self.dataset(resources=rows, groups=groups)
+        with dataset._connect() as conn:
+            ranks = unification_ranks(conn)
+            facts = unification_preferences(conn, [row['id'] for row in rows])
+            self.assertEqual(facts, unification_preferences(conn))
+        self.assertEqual(ranks, {rid: acquisition_rank(fact) for rid, fact in facts.items()})
+        self.assertEqual(ranks, {'a': 0, 'other': 2, 'alias': 3})
 
     def test_multiple_native_anchors_are_ambiguous(self):
         groups = [{'id': f'unified:{anchor}', 'kind': 'unified', 'name': anchor, 'members': ['variant', anchor],

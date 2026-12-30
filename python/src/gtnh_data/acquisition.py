@@ -5,22 +5,46 @@ import json
 from .matching import choice_resources as resolve_choice, consumes
 
 
-def unification_preferences(connection, resource_ids=None):
-    """Read native anchors, without treating alias membership as output replacement."""
-    ids = None if resource_ids is None else tuple(dict.fromkeys(resource_ids))
-    if ids == ():
-        return {}
-    where = '' if ids is None else ' AND member.id IN (' + ','.join('?' for _ in ids) + ')'
-    rows = connection.execute("""
-        SELECT member.id, anchor.id, groups.id FROM resources member
-        CROSS JOIN members ON members.resource_id=member.id
-        CROSS JOIN records groups ON groups.id=members.group_id AND groups.collection='groups'
-        CROSS JOIN resources anchor ON anchor.id=json_extract(groups.payload,'$.name')
+def _unification_rows(connection, resource_ids):
+    # For a whole catalog, check group provenance once per group. For a page,
+    # use the reverse membership index starting at the requested resources.
+    if resource_ids is None:
+        tables = """
+            records groups
+            CROSS JOIN resources anchor ON anchor.id=json_extract(groups.payload,'$.name')
+            CROSS JOIN members ON members.group_id=groups.id
+            CROSS JOIN resources member ON member.id=members.resource_id
+        """
+        where, values = '', ()
+    else:
+        tables = """
+            resources member
+            CROSS JOIN members ON members.resource_id=member.id
+            CROSS JOIN records groups ON groups.id=members.group_id
+            CROSS JOIN resources anchor ON anchor.id=json_extract(groups.payload,'$.name')
+        """
+        values = tuple(dict.fromkeys(resource_ids))
+        if not values:
+            return ()
+        where = ' AND member.id IN (' + ','.join('?' for _ in values) + ')'
+    return connection.execute(f"""
+        SELECT member.id, anchor.id, groups.id FROM {tables}
         WHERE groups.collection='groups' AND json_extract(groups.payload,'$.kind')='unified'
           AND json_extract(groups.payload,'$.provenance.owner')='GTOreDictUnificator.getNonUnifiedStacks'
           AND member.kind='item' AND anchor.kind='item' AND member.nbt=anchor.nbt
           AND member.metadata IS NOT 32767 AND anchor.metadata IS NOT 32767
-    """ + where, () if ids is None else ids)
+    """ + where, values)
+
+
+def _unification_status(rid, anchor):
+    if anchor is None:
+        return 'ambiguous'
+    return 'canonical' if rid == anchor else 'noncanonical_unification_variant'
+
+
+def unification_preferences(connection, resource_ids=None):
+    """Read native anchors, without treating alias membership as output replacement."""
+    rows = _unification_rows(connection, resource_ids)
     facts = {}
     for rid, preferred, gid in rows:
         fact = facts.setdefault(rid, {'preferred_resource_ids': set(), 'group_ids': set()})
@@ -28,16 +52,28 @@ def unification_preferences(connection, resource_ids=None):
         fact['group_ids'].add(gid)
     for rid, fact in facts.items():
         preferred = fact['preferred_resource_ids']
-        status = 'ambiguous' if len(preferred) != 1 else 'canonical' if rid in preferred else 'noncanonical_unification_variant'
+        status = _unification_status(rid, next(iter(preferred)) if len(preferred) == 1 else None)
         fact.update(status=status, preferred_resource_ids=sorted(preferred), group_ids=sorted(fact['group_ids']),
                     evidence='captured_native_unification_anchor', replacement_confirmed=False)
     return facts
 
 
+_RANKS = {'canonical': 0, 'unassociated': 1, 'ambiguous': 2, 'noncanonical_unification_variant': 3}
+
+
+def unification_ranks(connection):
+    """Only the secondary sort key is needed for search, not every group's evidence."""
+    anchors = {}
+    for rid, anchor, _ in _unification_rows(connection, None):
+        if anchors.setdefault(rid, anchor) != anchor:
+            anchors[rid] = None
+    return {rid: _RANKS[_unification_status(rid, anchor)] for rid, anchor in anchors.items()}
+
+
 def acquisition_rank(analysis):
     """Secondary search rank. Text relevance remains the primary key."""
     status = analysis.get('unification', analysis).get('status', 'unassociated')
-    return {'canonical': 0, 'unassociated': 1, 'ambiguous': 2, 'noncanonical_unification_variant': 3}.get(status, 1)
+    return _RANKS.get(status, _RANKS['unassociated'])
 
 
 def _known_process_state(process):
