@@ -10,6 +10,9 @@ from .snapshot_validation import invalid_constant, validate_manifest, validate_r
 def build_database(source, manifest, temporary):
     connection = sqlite3.connect(temporary)
     try:
+        # Pack more of the multi-kilobyte recipe and resource payloads into
+        # each leaf page without increasing SQLite's byte-based cache budget
+        connection.execute("PRAGMA page_size=16384")
         _create_schema(connection)
         connection.execute("INSERT INTO metadata VALUES('manifest',?)", (_json(manifest),))
         for collection in COLLECTIONS:
@@ -106,6 +109,9 @@ def _create_lookup_indexes(connection):
         "CREATE INDEX source_environment ON source_environments(environment_id,source_id)",
     ):
         connection.execute(statement)
+    # Without selectivity statistics SQLite can prefer scanning every item
+    # in catalog order over looking up a single ingredient by registry name
+    connection.execute("ANALYZE resources")
 
 
 def _insert_record(connection, collection, record):

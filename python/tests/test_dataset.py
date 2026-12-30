@@ -911,6 +911,23 @@ class DatasetTests(unittest.TestCase):
         trace = dataset.trace_processes(start_id="concrete-log", target_id="plank")
         self.assertTrue(any(edge["source"] == "resource:concrete-log" and edge["target"] == "process:cut" for edge in trace["edges"]))
 
+    def test_ordered_ingredient_lookup_does_not_scan_the_item_catalog(self):
+        rows = [resource(f'other-{i}') for i in range(2000)]
+        rows.extend([resource('z1', registry_name='test:part'), resource('z2', registry_name='test:part', metadata=2)])
+        dataset = Dataset.import_snapshot(snapshot(self.root / 'capture', resources=rows), self.root / 'db.sqlite')
+        with dataset._connect() as con:
+            for mode, expected in [('exact', ['z1']), ('wildcard', ['z1', 'z2'])]:
+                predicate = choice('z1', mode)
+                predicate['match']['nbt_sensitive'] = False
+                # Count SQLite instructions instead of relying on wall time or plan text
+                ticks = []
+                con.set_progress_handler(lambda: ticks.append(1), 100)
+                try:
+                    self.assertEqual(choice_resources(con, predicate), expected)
+                finally:
+                    con.set_progress_handler(None, 0)
+                self.assertLess(len(ticks), 10, mode)
+
     def test_overlapping_wildcard_and_exact_members_share_global_order_and_limit(self):
         resources = [resource(id, registry_name="test:part", metadata=meta)
                      for id, meta in (("z", 32767), ("b", 1), ("a", 9), ("c", 1))]
