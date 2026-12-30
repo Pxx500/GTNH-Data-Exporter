@@ -77,7 +77,7 @@ def diagnose(dataset, connection, request, required, excluded, tier_filter, sear
     if filters:
         result['active_filters'] = filters
 
-    clause, values = dataset._using_clause(connection, start)
+    clause, values = dataset._cache.ingredients.using_clause(connection, start)
     consumers = [row[0] for row in connection.execute(
         "SELECT id FROM records WHERE collection='processes' AND " + clause + ' ORDER BY id LIMIT ?',
         (*values, _SAMPLE_SIZE + 1))]

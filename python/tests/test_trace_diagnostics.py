@@ -98,7 +98,7 @@ class TraceDiagnosticsTests(unittest.TestCase):
             (dict(start_id='a', target_id='a', required_resource_ids=['c']), 'same_endpoint_requires_intermediate'),
             (dict(start_id='tool', target_id='b', terminal_artifact_policy='direct_targets_only'),
              'terminal_endpoints_incompatible')]
-        with patch.object(db, '_using_clause', side_effect=AssertionError('unexpected input probe')):
+        with patch.object(db._cache.ingredients, 'using_clause', side_effect=AssertionError('unexpected input probe')):
             for options, blocker in cases:
                 with self.subTest(options=options):
                     info = db.trace_processes(**options, view='overview')['diagnostics']

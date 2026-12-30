@@ -739,6 +739,27 @@ class DatasetTests(unittest.TestCase):
         trace = dataset.trace_processes(start_id="concrete", target_id="product")
         self.assertTrue(any(entry["domain"] == "trace.matching" and entry["status"] == "partial" for entry in trace["coverage"]))
 
+    def test_reverse_matches_and_coverage_keep_distinct_scopes_after_cache_reuse(self):
+        rows = [resource('a', registry_name='test:ore', metadata=2),
+                resource('b', registry_name='test:ore', metadata=3),
+                resource('other'), resource('out')]
+        recipes = [process('uses-a', [slot(choice('a', 'wildcard'))], ['out']),
+                   process('uses-b', [slot(choice('b', 'wildcard'))], ['out']),
+                   process('other', [slot(choice('other', 'wildcard'))], ['out']),
+                   process('named', [], ['other'], conditions={'dynamic_inputs': 'named_reason'}),
+                   process('unknown', [slot(choice('other', 'native_unknown'))], ['out'], family='lathe')]
+        data = Dataset.import_snapshot(snapshot(self.root / 'capture', resources=rows, processes=recipes),
+                                       self.root / 'index.sqlite')
+        first = data.find_processes(input_id='a')
+        self.assertEqual([r['id'] for r in first['items']], ['uses-a', 'uses-b'])
+        self.assertEqual(first['unresolved_matches'], 2)
+        self.assertEqual(data.find_processes(input_id='b', output_id='out')['unresolved_matches'], 1)
+        self.assertEqual(data.find_processes(input_id='b', family='lathe', output_id='other')['unresolved_matches'], 0)
+        self.assertEqual(data.find_processes(input_id='other')['items'], [recipes[2]])
+        self.assertEqual(data.find_processes(input_id='a', input_mode='declared')['items'], [recipes[0]])
+        data._discard_query_cache()
+        self.assertEqual(first, data.find_processes(input_id='a'))
+
     def test_declared_input_lookup_finds_anchors_without_claiming_native_matches(self):
         declared = process('declared', [], ['product'], executable=None,
             conditions={'native_inputs': [slot(choice('feed', 'native_unknown'))],

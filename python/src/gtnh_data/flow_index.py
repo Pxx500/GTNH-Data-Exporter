@@ -911,77 +911,77 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
         return handle.snapshot()
 
 
-def path_details(dataset, paths, resources, processes, branches):
+def path_details(dataset, connection, paths, resources, processes, branches):
     details, categories, groups = [], {}, {}
     @lru_cache(maxsize=None)
     def material_hint_for(rid):
         record = resources[rid]
         association = (record.get('material_facts') or {}).get('association') or {}
         return material_tokens(record), material_basis(record), (record['kind'], association.get('prefix'))
-    with dataset._connect() as connection:
-        def category_groups(rid):
-            if rid not in categories:
-                matched, basis = [], 'native_ore_dictionary_matching_membership'
-                categories[rid] = matched, basis
-                resource = resources[rid]
-                if 'ore_dictionary_membership' in resource:
-                    membership = resource['ore_dictionary_membership']
-                    if (resource['kind'] != 'item' or not isinstance(membership, dict) or membership.get('status') != 'captured'
-                            or membership.get('source_api') != 'OreDictionary.getOreIDs'
-                            or membership.get('matching_semantics') != 'item_and_metadata_with_wildcard_nbt_ignored'
-                            or not isinstance(membership.get('group_ids'), list)
-                            or any(not isinstance(gid, str) or not gid for gid in membership['group_ids'])):
-                        return categories[rid]
-                    candidate_ids = sorted(set(membership['group_ids']))
-                else:
-                    # Existing immutable captures retain their exact registered-member evidence.
-                    basis = 'exact_captured_ore_dictionary_membership'
-                    candidate_ids = [gid for gid, in connection.execute("SELECT group_id FROM members WHERE resource_id=? "
-                        "AND group_id GLOB 'ore:craftingTool*' ORDER BY group_id", (rid,))]
-                for gid in candidate_ids:
-                    if gid not in groups:
-                        try:
-                            groups[gid] = dataset._record(connection, 'groups', gid)
-                        except DatasetError:
-                            groups[gid] = None
-                    group = groups[gid]
-                    if group is None or (basis == 'native_ore_dictionary_matching_membership'
-                            and (group['kind'] != 'ore_dict' or gid != 'ore:' + group['name'])):
-                        matched.clear()
-                        return categories[rid]
-                    if group['kind'] == 'ore_dict' and group['name'].startswith('craftingTool'):
-                        matched.append(gid)
-                categories[rid] = matched, basis
-            return categories[rid]
 
-        for index, path in enumerate(paths):
-            if not path['process_ids']:
-                continue
-            missing, breaks, byproducts, input_hints = 0, 0, [], []
-            for step, (source, dest, pid) in enumerate(zip(path['resource_ids'], path['resource_ids'][1:], path['process_ids'])):
-                comparison = material_comparison(material_hint_for(source), material_hint_for(dest))
-                missing += int(comparison == 1)
-                breaks += int(comparison == 4)
-                outputs = processes[pid]['outputs']
-                position = next(i for i, output in enumerate(outputs) if output['resource_id'] == dest)
-                if position:
-                    byproducts.append({'process_id': pid, 'resource_id': dest, 'basis': 'secondary_output_position_hint'})
-                group_ids, basis = category_groups(source)
-                if group_ids:
-                    # Category membership does not establish actual tool use or remainder behavior.
-                    conditions = processes[pid]['conditions']
-                    input_hints.append({'step_index': step, 'process_id': pid, 'resource_id': source,
-                        'category': 'crafting_tool', 'basis': basis,
-                        'group_ids': group_ids, 'input_role': 'consume',
-                        'native_accounting': {key: conditions.get(key) for key in
-                            ('tool_accounting', 'container_returns', 'input_accounting')},
-                        'scope': 'selected_resource_category_only'})
-            branch = next((row for row in branches if index in row['path_indices']), {})
-            details.append({'path_index': index, 'material_continuity': 'discontinuous' if breaks else 'partial' if missing else 'supported',
-                'selection_reason': 'Preserved a target ingredient branch despite a material discontinuity hint' if breaks else
-                                    'Dependency branch found with incomplete material hints' if missing else
-                                    'Prioritized native material continuity and target ingredient coverage',
-                'byproduct_steps': byproducts, 'target_process_id': branch.get('target_process_id'),
-                'target_slot_index': branch.get('slot_index'), 'scope': 'dependency_spine_with_external_inputs',
-                'input_category_hints': input_hints})
+    def category_groups(rid):
+        if rid not in categories:
+            matched, basis = [], 'native_ore_dictionary_matching_membership'
+            categories[rid] = matched, basis
+            resource = resources[rid]
+            if 'ore_dictionary_membership' in resource:
+                membership = resource['ore_dictionary_membership']
+                if (resource['kind'] != 'item' or not isinstance(membership, dict) or membership.get('status') != 'captured'
+                        or membership.get('source_api') != 'OreDictionary.getOreIDs'
+                        or membership.get('matching_semantics') != 'item_and_metadata_with_wildcard_nbt_ignored'
+                        or not isinstance(membership.get('group_ids'), list)
+                        or any(not isinstance(gid, str) or not gid for gid in membership['group_ids'])):
+                    return categories[rid]
+                candidate_ids = sorted(set(membership['group_ids']))
+            else:
+                # Existing immutable captures retain their exact registered-member evidence.
+                basis = 'exact_captured_ore_dictionary_membership'
+                candidate_ids = [gid for gid, in connection.execute("SELECT group_id FROM members WHERE resource_id=? "
+                    "AND group_id GLOB 'ore:craftingTool*' ORDER BY group_id", (rid,))]
+            for gid in candidate_ids:
+                if gid not in groups:
+                    try:
+                        groups[gid] = dataset._record(connection, 'groups', gid)
+                    except DatasetError:
+                        groups[gid] = None
+                group = groups[gid]
+                if group is None or (basis == 'native_ore_dictionary_matching_membership'
+                        and (group['kind'] != 'ore_dict' or gid != 'ore:' + group['name'])):
+                    matched.clear()
+                    return categories[rid]
+                if group['kind'] == 'ore_dict' and group['name'].startswith('craftingTool'):
+                    matched.append(gid)
+            categories[rid] = matched, basis
+        return categories[rid]
+
+    for index, path in enumerate(paths):
+        if not path['process_ids']:
+            continue
+        missing, breaks, byproducts, input_hints = 0, 0, [], []
+        for step, (source, dest, pid) in enumerate(zip(path['resource_ids'], path['resource_ids'][1:], path['process_ids'])):
+            comparison = material_comparison(material_hint_for(source), material_hint_for(dest))
+            missing += int(comparison == 1)
+            breaks += int(comparison == 4)
+            outputs = processes[pid]['outputs']
+            position = next(i for i, output in enumerate(outputs) if output['resource_id'] == dest)
+            if position:
+                byproducts.append({'process_id': pid, 'resource_id': dest, 'basis': 'secondary_output_position_hint'})
+            group_ids, basis = category_groups(source)
+            if group_ids:
+                # Category membership does not establish actual tool use or remainder behavior.
+                conditions = processes[pid]['conditions']
+                input_hints.append({'step_index': step, 'process_id': pid, 'resource_id': source,
+                    'category': 'crafting_tool', 'basis': basis,
+                    'group_ids': group_ids, 'input_role': 'consume',
+                    'native_accounting': {key: conditions.get(key) for key in
+                        ('tool_accounting', 'container_returns', 'input_accounting')},
+                    'scope': 'selected_resource_category_only'})
+        branch = next((row for row in branches if index in row['path_indices']), {})
+        details.append({'path_index': index, 'material_continuity': 'discontinuous' if breaks else 'partial' if missing else 'supported',
+            'selection_reason': 'Preserved a target ingredient branch despite a material discontinuity hint' if breaks else
+                                'Dependency branch found with incomplete material hints' if missing else
+                                'Prioritized native material continuity and target ingredient coverage',
+            'byproduct_steps': byproducts, 'target_process_id': branch.get('target_process_id'),
+            'target_slot_index': branch.get('slot_index'), 'scope': 'dependency_spine_with_external_inputs',
+            'input_category_hints': input_hints})
     return details

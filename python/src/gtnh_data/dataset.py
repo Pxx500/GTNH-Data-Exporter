@@ -10,7 +10,7 @@ import re
 import sqlite3
 import tempfile
 import threading
-from collections import Counter, OrderedDict, deque
+from collections import OrderedDict, deque
 from copy import deepcopy
 from contextlib import contextmanager
 from fractions import Fraction
@@ -19,7 +19,7 @@ from itertools import product
 from pathlib import Path
 
 from .artifacts import COLLECTIONS, DatasetError, _json
-from .matching import accounting_key, choice_resources, consumes
+from .matching import IngredientLookup, accounting_key, choice_resources, consumes, match_key
 from .resource_search import ResourceSearch
 from .snapshot_database import build_database
 from .snapshot_validation import read_manifest
@@ -35,6 +35,7 @@ class _QueryCache:
 
     def __init__(self):
         self.resources = ResourceSearch()
+        self.ingredients = IngredientLookup()
         self.acquisition = OrderedDict()
         self.acquisition_lock = threading.Lock()
         self.distances = None
@@ -653,78 +654,6 @@ class Dataset:
         result['search']['scope_semantics'] = 'Resource catalog and group membership are scoped. Recipe families and all captured outputs are scoped. Raw input predicates remain unchanged'
         return ledger_json(result)
 
-    def _using_clause(self, connection, resource_id):
-        self._record(connection, "resources", resource_id)
-        return """id IN (
-            WITH requested AS (SELECT * FROM resources WHERE id=?)
-            SELECT inputs.process_id FROM requested JOIN inputs ON inputs.resource_id=requested.id
-                WHERE inputs.mode='exact'
-            UNION
-            SELECT inputs.process_id FROM requested
-                JOIN resources anchor ON anchor.kind=requested.kind AND anchor.registry_name=requested.registry_name
-                    AND anchor.metadata IS requested.metadata
-                JOIN inputs ON inputs.resource_id=anchor.id
-                WHERE inputs.mode='exact' AND inputs.nbt_sensitive=0
-            UNION
-            SELECT inputs.process_id FROM requested
-                JOIN resources member ON member.kind=requested.kind AND member.registry_name=requested.registry_name
-                    AND (member.metadata IS requested.metadata OR member.metadata=32767)
-                JOIN members ON members.resource_id=member.id
-                JOIN inputs ON inputs.group_id=members.group_id
-                LEFT JOIN resources anchor ON anchor.id=inputs.resource_id
-                WHERE inputs.mode IN ('ore_dict','unified')
-                    AND (inputs.nbt_sensitive IS NOT 1 OR requested.nbt=COALESCE(anchor.nbt,member.nbt))
-            UNION
-            SELECT inputs.process_id FROM requested
-                JOIN resources anchor ON anchor.kind=requested.kind AND anchor.registry_name=requested.registry_name
-                JOIN inputs ON inputs.resource_id=anchor.id
-                WHERE inputs.mode='wildcard' AND (inputs.nbt_sensitive=0 OR anchor.nbt=requested.nbt)
-        )""", (resource_id,)
-
-    @staticmethod
-    def _unresolved_input_clause():
-        return """(
-            (json_type(payload,'$.conditions.dynamic_inputs')='text'
-             AND length(trim(json_extract(payload,'$.conditions.dynamic_inputs')))>0) OR
-            EXISTS (SELECT 1 FROM inputs WHERE inputs.process_id=records.id
-                    AND (mode='native_unknown' OR (mode='unified' AND group_id IS NULL)))
-        )"""
-
-    def _declared_input_clause(self, connection, resource_id):
-        self._record(connection, "resources", resource_id)
-        return """(
-            id IN (SELECT process_id FROM inputs WHERE resource_id=?) OR
-            EXISTS (
-                SELECT 1 FROM json_each(CASE
-                    WHEN json_type(records.payload,'$.conditions.native_inputs')='array'
-                    THEN json_extract(records.payload,'$.conditions.native_inputs') ELSE '[]' END) native_slot
-                JOIN json_each(CASE WHEN native_slot.type='object' THEN CASE
-                    WHEN json_type(native_slot.value,'$.choices')='array'
-                    THEN json_extract(native_slot.value,'$.choices') ELSE '[]' END ELSE '[]' END) native_choice
-                WHERE CASE WHEN native_choice.type='object' THEN CASE
-                    WHEN json_type(native_choice.value,'$.resource_id')='text'
-                    THEN json_extract(native_choice.value,'$.resource_id') END END = ?
-            )
-        )""", (resource_id, resource_id)
-
-    def _unresolved_producer_ids(self, connection, resource_ids):
-        ids = tuple(resource_ids)
-        batch_size = min(500, connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
-        predicate = self._unresolved_input_clause()
-        found = set()
-        for offset in range(0, len(ids), batch_size):
-            chunk = ids[offset:offset + batch_size]
-            values = ','.join('(?)' for _ in chunk)
-            rows = connection.execute(
-                "WITH requested(resource_id) AS (VALUES " + values + ") "
-                "SELECT requested.resource_id FROM requested WHERE EXISTS ("
-                "SELECT 1 FROM records WHERE collection='processes' "
-                "AND id IN (SELECT process_id FROM outputs WHERE outputs.resource_id=requested.resource_id) "
-                "AND (" + predicate + " OR json_extract(payload,'$.conditions.dynamic_output')='unresolved') LIMIT 1)",
-                chunk)
-            found.update(row[0] for row in rows)
-        return found
-
     def find_processes(self, *, input_id=None, output_id=None, family=None, input_mode="matched", offset=0, limit=50):
         if input_mode not in ("matched", "declared"):
             raise DatasetError("input_mode must be matched or declared")
@@ -733,8 +662,8 @@ class Dataset:
         clauses, parameters = ["1"], ()
         with self._connect() as connection:
             if input_id is not None:
-                clause, values = (self._declared_input_clause(connection, input_id) if input_mode == "declared"
-                                  else self._using_clause(connection, input_id))
+                clause, values = (self._cache.ingredients.declared_clause(connection, input_id) if input_mode == "declared"
+                                  else self._cache.ingredients.using_clause(connection, input_id))
                 clauses.append(clause)
                 parameters += values
             if output_id is not None:
@@ -749,17 +678,7 @@ class Dataset:
                 result['input_lookup'] = {'mode': 'declared', 'scope': 'literal_captured_resource_references',
                                           'matching_evaluated': False}
                 return result
-            unresolved = 0
-            if input_id is not None:
-                extra_clauses = [self._unresolved_input_clause()]
-                extra_values = ()
-                if output_id is not None:
-                    extra_clauses.append("id IN (SELECT process_id FROM outputs WHERE resource_id=?)")
-                    extra_values += (output_id,)
-                if family is not None:
-                    extra_clauses.append("json_extract(payload,'$.family')=?")
-                    extra_values += (family,)
-                unresolved = connection.execute("SELECT COUNT(*) FROM records WHERE collection='processes' AND " + " AND ".join(extra_clauses), extra_values).fetchone()[0]
+            unresolved = self._cache.ingredients.unresolved_count(connection, output_id, family) if input_id is not None else 0
             result.update(matching_complete=unresolved == 0, unresolved_matches=unresolved)
             return result
 
@@ -1022,7 +941,7 @@ class Dataset:
                             continue
                         if match["mode"] in ("ore_dict", "unified") and not match.get("group_id"):
                             continue
-                        key = _json({"resource_id": choice.get("resource_id"), "match": match})
+                        key = match_key(choice)
                         if key not in choices:
                             candidates = choice_resources(connection, choice)
                             search["expansion_work"] += len(candidates)
@@ -1216,7 +1135,7 @@ class Dataset:
                 if (not consumes(slot, choice) or match['mode'] == 'native_unknown'
                         or match['mode'] in ('unified', 'ore_dict') and not match.get('group_id')):
                     continue
-                key = _json({'resource_id': choice.get('resource_id'), 'match': match})
+                key = match_key(choice)
                 if key not in choices:
                     choices[key] = set(choice_resources(connection, choice)) - excluded
                     search['expansion_work'] += len(choices[key])
@@ -1264,7 +1183,7 @@ class Dataset:
                 if depth >= min(2, scope):
                     continue
                 search['source']['examined_resources'] += 1
-                clause, values = self._using_clause(connection, rid)
+                clause, values = self._cache.ingredients.using_clause(connection, rid)
                 rows = connection.execute("SELECT id,payload FROM records WHERE collection='processes' AND " + clause + ' ORDER BY id', values)
                 for row in rows:
                     if len(records) >= search['source']['process_limit']:
@@ -1713,169 +1632,12 @@ class Dataset:
             from .trace_overview import overview
             result = overview(self, connection, request, snapshot, records, group_exclusions, tier_filter, counts)
         else:
-            result = self._trace_graph(connection, request, snapshot, records, group_exclusions, tier_filter, counts)
+            from .trace_graph import trace_graph
+            result = trace_graph(self, connection, request, snapshot, records, group_exclusions, tier_filter, counts)
         if not paths:
             from .trace_diagnostics import diagnose
             result['diagnostics'] = diagnose(self, connection, request, required, excluded, tier_filter, search, limits)
         return result
-
-    def _trace_graph(self, connection, request, snapshot, records, group_exclusions, tier_filter, prepared_counts):
-        start_id, target_id = request['start_id'], request['target_id']
-        path_selection, view = request['path_selection'], request['view']
-        route, paths, search, limit_reasons, duplicates, branches = snapshot
-        resource_ids = {start_id, target_id}
-        processes, edges, input_slots, matching_candidates = {}, {}, {}, {}
-        unresolved = set()
-
-        for record in records:
-            id = record['id']
-            if record["executable"] is False:
-                continue
-            processes[id] = record
-            if connection.execute("SELECT 1 FROM records WHERE collection='processes' AND id=? AND " + self._unresolved_input_clause(), (id,)).fetchone():
-                unresolved.add(id)
-            slots = []
-            for slot_index, slot in enumerate(record["inputs"]):
-                candidates = set()
-                for choice_index, choice in enumerate(slot["choices"]):
-                    key = _json({'resource_id': choice.get('resource_id'), 'match': choice['match']})
-                    if key not in matching_candidates:
-                        matching_candidates[key] = tuple(choice_resources(connection, choice))
-                    for resource_id in matching_candidates[key]:
-                        resource_ids.add(resource_id)
-                        candidates.add(resource_id)
-                        edge = {"source": f"resource:{resource_id}", "target": f"process:{id}",
-                                "role": slot["role"], "slot_index": slot_index, "choice_index": choice_index}
-                        edges[_json(edge)] = edge
-                slots.append(candidates)
-            input_slots[id] = slots
-            for output in record["outputs"]:
-                resource_id = output["resource_id"]
-                resource_ids.add(resource_id)
-                edge = {"source": f"process:{id}", "target": f"resource:{resource_id}", "role": "output"}
-                edges[_json(edge)] = edge
-
-        coverage = [json.loads(row[0]) for row in connection.execute("SELECT payload FROM records WHERE collection='coverage' ORDER BY id")]
-        if paths and not prepared_counts:
-            prepared_counts = {
-                'unresolved_inputs': connection.execute("SELECT COUNT(*) FROM records WHERE collection='processes' AND "
-                                                        + self._unresolved_input_clause()).fetchone()[0],
-                'unresolved_outputs': connection.execute("SELECT COUNT(*) FROM records WHERE collection='processes' AND "
-                    "json_extract(payload,'$.conditions.dynamic_output')='unresolved'").fetchone()[0]}
-        if not prepared_counts:
-            coverage.append({'id': 'dataset:unavailable-counts', 'domain': 'trace.coverage', 'status': 'partial',
-                             'records': 0, 'reason': 'Prepared unresolved input and output counts are unavailable',
-                             'provenance': {'owner': 'Dataset'}})
-        unsupported_count = prepared_counts.get('unresolved_inputs')
-        if unsupported_count:
-            coverage.append({"id": "dataset:unresolved-matching", "domain": "trace.matching", "status": "partial",
-                             "records": unsupported_count, "reason": "Unsupported ingredient predicates can leave undiscovered routes in this snapshot",
-                             "provenance": {"owner": "Dataset"}})
-        unresolved_output_count = prepared_counts.get('unresolved_outputs')
-        if unresolved_output_count:
-            coverage.append({"id": "dataset:unresolved-outputs", "domain": "trace.outputs", "status": "partial",
-                             "records": unresolved_output_count, "reason": "Unresolved dynamic outputs cannot establish material paths",
-                             "provenance": {"owner": "Dataset"}})
-        edges_list = sorted(edges.values(), key=lambda edge: (edge["source"], edge["target"], edge["role"], edge.get("slot_index", -1), edge.get("choice_index", -1)))
-        cycles = self._cycles(edges_list)
-        cyclic_resources = {node.removeprefix("resource:") for component in cycles for node in component if node.startswith("resource:")}
-        unresolved_outputs = {output["resource_id"] for id in unresolved for output in processes[id]["outputs"]}
-        for component in cycles:
-            members = {node.removeprefix("resource:") for node in component if node.startswith("resource:")}
-            if members & unresolved_outputs:
-                unresolved_outputs.update(members)
-        source_coverage = [record for record in coverage if any(term in record["domain"].lower() for term in ("acquisition", "source", "worldgen", "drop", "trade"))]
-        incomplete_sources = not source_coverage or any(record["status"] != "complete" for record in source_coverage)
-        source_states = {}
-        source_ids = {}
-        generation_only = set()
-        rule_only = set()
-        # A single alternative slot may expand to thousands of matching resources.
-        # Share the same set of keys across the two indexed reads.
-        requested = (_json(sorted(resource_ids)),)
-        rows = connection.execute("""SELECT id,payload FROM records WHERE collection='resources'
-            AND id IN (SELECT value FROM json_each(?))""", requested)
-        resources = {rid: json.loads(payload) for rid, payload in rows}
-        if len(resources) != len(resource_ids):
-            raise DatasetError(f"Unknown resources ID: {min(resource_ids - resources.keys())}")
-        rows = connection.execute("""SELECT DISTINCT links.resource_id,records.payload
-            FROM source_outputs links JOIN records ON records.id=links.source_id
-            WHERE records.collection='sources' AND links.resource_id IN (SELECT value FROM json_each(?))
-            ORDER BY links.resource_id,records.id""", requested)
-        sources_by_resource = {}
-        for rid, payload in rows:
-            sources_by_resource.setdefault(rid, []).append(json.loads(payload))
-        unresolved_boundaries = self._unresolved_producer_ids(connection, resources)
-        for resource_id in resources:
-            sources = sources_by_resource.get(resource_id, ())
-            source_ids[resource_id] = [source["id"] for source in sources]
-            inventory_sources = [source for source in sources if any(
-                output['resource_id'] == resource_id
-                and self._inventory_source_output(output)
-                for output in source['outputs'])]
-            if sources and not inventory_sources:
-                if any(output['resource_id'] == resource_id and output.get('resource_semantics') == 'generated_ore_block_not_mining_drop'
-                       for source in sources for output in source['outputs']):
-                    generation_only.add(resource_id)
-                if any(output['resource_id'] == resource_id and output.get('resource_semantics') == 'mined_item_rule_candidate'
-                       for source in sources for output in source['outputs']):
-                    rule_only.add(resource_id)
-            if resource_id == start_id:
-                source_states[resource_id] = "assumed"
-            elif any(source["status"] == "active" and not source["conditions"] for source in inventory_sources):
-                source_states[resource_id] = "available"
-            elif any(source["status"] in ("active", "conditional") for source in inventory_sources):
-                source_states[resource_id] = "conditional"
-            elif (any(source["status"] == "unknown" for source in inventory_sources) or incomplete_sources
-                  or resource_id in generation_only or resource_id in rule_only or resource_id in unresolved_outputs or resource_id in unresolved_boundaries):
-                source_states[resource_id] = "unresolved"
-            else:
-                source_states[resource_id] = "no_known_source"
-
-        grounded = {id for id, status in source_states.items() if status in ("assumed", "available", "conditional")}
-        changed = True
-        while changed:
-            changed = False
-            for process_id, record in processes.items():
-                if process_id in unresolved or not all(choices & grounded for choices in input_slots[process_id]):
-                    continue
-                for output in record["outputs"]:
-                    if self._positive_output(output) and output["resource_id"] not in grounded:
-                        grounded.add(output["resource_id"])
-                        changed = True
-        produced = {output["resource_id"] for process_id, record in processes.items() if process_id not in unresolved
-                    for output in record["outputs"] if self._positive_output(output)}
-        needed = {id for slots in input_slots.values() for choices in slots for id in choices} | {start_id, target_id}
-        leaves = []
-        path_resources = {id for path in paths for id in path["resource_ids"]}
-        for resource_id in sorted(needed):
-            if resource_id != start_id and resource_id in path_resources and resource_id in produced and (resource_id not in cyclic_resources or resource_id in grounded):
-                continue
-            leaf = {"resource_id": resource_id, "status": source_states[resource_id], "sources": source_ids[resource_id]}
-            if resource_id in rule_only and leaf['status'] == 'unresolved':
-                leaf['reason'] = 'A stochastic per-harvest rule describes potential products, not a jointly available inventory or a cycle seed'
-            elif resource_id in cyclic_resources and resource_id not in grounded:
-                leaf["reason"] = "A cycle needs an external acquisition source or an explicit supplied seed"
-            elif resource_id in generation_only and leaf['status'] == 'unresolved':
-                leaf['reason'] = 'Configured generation describes a world block, not a captured inventory acquisition or mining drop'
-            elif (resource_id in unresolved_outputs or resource_id in unresolved_boundaries) and leaf["status"] == "unresolved":
-                leaf["reason"] = "Producer inputs, matching or outputs are unresolved"
-            leaves.append(leaf)
-        ordering, details = self._path_evidence(connection, path_selection, paths, resources, processes, route, branches)
-        detours = self._material_detours(paths, details, resources, processes, matching_candidates) if path_selection == 'material' else None
-        result = {"snapshot_id": self.snapshot_id, "start_id": start_id, "target_id": target_id,
-                "resources": [resources[id] for id in sorted(resources)], "processes": [processes[id] for id in sorted(processes)],
-                  "edges": edges_list, "leaves": leaves, "cycles": cycles, "truncated": bool(limit_reasons), "coverage": coverage,
-                  "route": route, "paths": paths, "search": search, "limit_reasons": sorted(limit_reasons), "duplicate_process_records": duplicates,
-                  'tier_filter': tier_filter, 'recipe_tiers': [self._recipe_tier(processes[id]) for id in sorted(processes)],
-                  'path_selection': path_selection, 'branch_coverage': branches, 'path_details': details,
-                  'group_exclusions': group_exclusions}
-        if ordering is not None:
-            result['path_ordering'] = ordering
-        if detours is not None:
-            result['material_detour_analysis'] = detours
-        result.update(self._trace_groups(connection, processes, paths, matching_candidates))
-        return self._compact_trace(result, connection, view=view) if view != 'full' else result
 
     def _path_evidence(self, connection, selection, paths, resources, processes, route, branches):
         if selection != 'material':
@@ -1896,7 +1658,7 @@ class Dataset:
         if missing:
             resources = {**resources, **{r['id']: r for r in self._ordered_records(connection, 'resources', sorted(missing))}}
         ordering = self._order_material_paths(paths, resources, processes, route, branches)
-        return ordering, path_details(self, paths, resources, processes, branches)
+        return ordering, path_details(self, connection, paths, resources, processes, branches)
 
     def _material_window_cases(self, path, captured, work, limits):
         """Enumerate complete deterministic selected-path ledgers under explicit work bounds."""
@@ -1910,7 +1672,7 @@ class Dataset:
         for record in records:
             for index, slot in enumerate(record['inputs']):
                 yield 'work', 1
-                rows = [(ci, captured['matching_candidates'][_json({'resource_id': choice.get('resource_id'), 'match': choice['match']})])
+                rows = [(ci, captured['matching_candidates'][match_key(choice)])
                         for ci, choice in enumerate(slot['choices'])]
                 if any(not ids for _, ids in rows):
                     yield 'case', None
@@ -1952,12 +1714,12 @@ class Dataset:
                 return
             yield 'case', plan
 
-    def _material_detours(self, paths, details, resources, processes, matching_candidates):
+    def _material_detours(self, paths, details, resource_ids, processes, matching_candidates):
         from .balance import ledger_json
         limits = {'windows': 128, 'cases': 256, 'matching_rows': 4096, 'cases_per_window': 16}
         work = {'windows': 0, 'cases': 0, 'matching_rows': 0}
         counts = {'zero_net': 0, 'conditional_zero_net': 0, 'nonzero': 0, 'unknown': 0}
-        captured = {'resources': resources, 'processes': processes, 'matching_candidates': matching_candidates}
+        captured = {'resources': resource_ids, 'processes': processes, 'matching_candidates': matching_candidates}
         total = sum(max(0, len(path['process_ids']) - size + 1) for path in paths for size in (2, 3))
         by_path = {detail['path_index']: detail for detail in details}
         for detail in details:
@@ -2118,20 +1880,17 @@ class Dataset:
         if not self._fixed_material_effects(record, auxiliary):
             return None
 
-        def amount(value):
-            return str(Fraction(str(value)))
-
         singleton_inputs, requirements = {}, []
         for index, slot in enumerate(record['inputs']):
             if index in auxiliary:
                 continue
             alternatives = set()
             for choice in slot['choices']:
-                match = choice['match']
-                key = _json({'resource_id': choice.get('resource_id'), 'match': match})
+                key = match_key(choice)
                 if not matching_candidates[key]:
                     return None
-                alternatives.update((id, amount(choice['amount'])) for id in matching_candidates[key])
+                amount = str(Fraction(str(choice['amount'])))
+                alternatives.update((rid, amount) for rid in matching_candidates[key])
             if len(alternatives) == 1:
                 id, quantity = next(iter(alternatives))
                 singleton_inputs[id] = singleton_inputs.get(id, Fraction()) + Fraction(quantity)
@@ -2188,72 +1947,6 @@ class Dataset:
         if self._trace_jobs is not None:
             self._trace_jobs.shutdown()
 
-    def _compact_trace(self, result, connection, *, view='compact'):
-        """Summarize expanded candidate records while keeping recipe authority intact."""
-        retained = {result['start_id'], result['target_id']}
-        retained.update(id for path in result['paths'] for id in path['resource_ids'])
-        for process in result['processes']:
-            retained.update(choice['resource_id'] for slot in process['inputs'] for choice in slot['choices']
-                            if choice.get('resource_id') is not None)
-            retained.update(output['resource_id'] for output in process['outputs'])
-        for detail in result['path_details']:
-            for window in detail.get('material_detours', []):
-                witness = window['witness']
-                retained.update(witness['required_start_stock'])
-                retained.update(witness['presence'])
-                retained.update(selection['resource_id'] for slots in witness['selections'].values()
-                                for selection in slots.values())
-        candidates = {}
-        for edge in result['edges']:
-            if edge['source'].startswith('resource:') and edge['target'].startswith('process:'):
-                key = edge['target'][8:], edge['slot_index'], edge['choice_index']
-                candidates.setdefault(key, set()).add(edge['source'][9:])
-        grouped = []
-        for process in result['processes']:
-            for si, slot in enumerate(process['inputs']):
-                for ci, choice in enumerate(slot['choices']):
-                    members = candidates.get((process['id'], si, ci), set())
-                    omitted = members - retained
-                    if omitted:
-                        grouped.append({'process_id': process['id'], 'slot_index': si, 'choice_index': ci,
-                                        'mode': choice['match']['mode'], 'group_id': choice['match'].get('group_id'),
-                                        'candidate_count': len(members), 'embedded_candidate_count': len(members & retained),
-                                        'omitted_candidate_count': len(omitted), 'basis': 'expanded_matching_candidates',
-                                        'count_scope': 'resolved_members_in_full_trace_input_edges'})
-        resources = [row for row in result['resources'] if row['id'] in retained]
-        missing_anchors = retained - {row['id'] for row in result['resources']}
-        resources.extend(self._record(connection, 'resources', id) for id in sorted(missing_anchors))
-        resources.sort(key=lambda row: row['id'])
-        edges = [row for row in result['edges'] if all(not node.startswith('resource:') or node[9:] in retained
-                 for node in (row['source'], row['target']))]
-        leaves = [row for row in result['leaves'] if row['resource_id'] in retained]
-        omitted_leaves = [row for row in result['leaves'] if row['resource_id'] not in retained]
-        full_counts = {key: len(result[key]) for key in ('resources', 'edges', 'leaves')}
-        returned_counts = {'resources': len(resources), 'edges': len(edges), 'leaves': len(leaves)}
-        cyclic_resources = {node[9:] for component in result['cycles'] for node in component if node.startswith('resource:')}
-        presentation = {'view': 'compact', 'scope': 'dependency_spines_with_declared_choices_and_external_inputs',
-                        'full_counts': full_counts, 'returned_counts': returned_counts,
-                        'omitted_counts': {key: full_counts[key] - returned_counts[key] +
-                                           (len(missing_anchors) if key == 'resources' else 0) for key in full_counts},
-                        'added_declared_anchor_resource_count': len(missing_anchors),
-                        'omitted_leaf_status_counts': dict(Counter(row['status'] for row in omitted_leaves)),
-                        'omitted_leaf_reason_counts': dict(Counter(row['reason'] for row in omitted_leaves if 'reason' in row)),
-                        'omitted_leaf_source_ids': sorted({id for row in omitted_leaves for id in row['sources']}),
-                        'grouped_match_refs': grouped,
-                        'cycle_reference_scope': 'full_node_ids_may_reference_unembedded_candidate_records',
-                        'unembedded_cycle_resource_count': len(cyclic_resources - retained),
-                        'notice': 'Expanded candidate members are omitted from presentation. No selected recipe records are omitted. '
-                                  'This remains a dependency spine with external input requirements.'}
-        if view == 'concise':
-            omitted = ('material_facts', 'provenance')
-            counts = {field: sum(field in row for row in resources) for field in omitted}
-            resources = [{key: value for key, value in row.items() if key not in omitted} for row in resources]
-            presentation.update(view='concise', resource_record_scope='resource_records_with_explicit_metadata_omissions',
-                                omitted_resource_field_counts=counts,
-                                resource_detail_notice='Resource material_facts and provenance are omitted. '
-                                                       'Resolve exact resource IDs in the same snapshot for full records.')
-        return dict(result, resources=resources, edges=edges, leaves=leaves, presentation=presentation)
-
     def _selected_path(self, connection, path, selections, preferred_input=None, *, captured=None):
         if not isinstance(path, dict) or set(path) != {'resource_ids', 'process_ids'}:
             raise DatasetError('main_path must contain resource_ids and process_ids')
@@ -2283,7 +1976,7 @@ class Dataset:
             unresolved_flow = False
             for slot_index, slot in enumerate(raw['inputs']):
                 candidates = [set(choice_resources(connection, c) if captured is None else captured['matching_candidates'][
-                                _json({'resource_id': c.get('resource_id'), 'match': c['match']})]) if c['match']['mode'] != 'native_unknown'
+                                match_key(c)]) if c['match']['mode'] != 'native_unknown'
                               and (c['match']['mode'] not in ('unified', 'ore_dict') or c['match'].get('group_id')) else set()
                               for c in slot['choices']]
                 requested = selections.get(id, {}).get(str(slot_index), selections.get(id, {}).get(slot_index))
@@ -2642,7 +2335,7 @@ class Dataset:
                 if depth >= max_depth:
                     reasons.add('candidate_depth')
                     continue
-                clause, values = self._using_clause(connection, resource_id)
+                clause, values = self._cache.ingredients.using_clause(connection, resource_id)
                 for row in connection.execute('SELECT id,payload FROM records WHERE collection=\'processes\' AND '
                                                + clause + ' ORDER BY id', values):
                     pid = row['id']
@@ -2664,7 +2357,7 @@ class Dataset:
                         requested = selections.get(pid, {}).get(str(si), selections.get(pid, {}).get(si))
                         for ci, choice in enumerate(slot['choices']):
                             match = choice['match']
-                            key = _json({'resource_id': choice.get('resource_id'), 'match': match})
+                            key = match_key(choice)
                             if key not in choices:
                                 choices[key] = (choice_resources(connection, choice) if match['mode'] != 'native_unknown'
                                                 and (match['mode'] not in ('unified', 'ore_dict') or match.get('group_id')) else [])
@@ -2740,40 +2433,3 @@ class Dataset:
             if reasons:
                 result['status'] = 'limited'
             return ledger_json(result)
-
-    @staticmethod
-    def _cycles(edges):
-        """Iterative SCC discovery avoids recursion limits on long process graphs."""
-        adjacency, reverse = {}, {}
-        for edge in edges:
-            source, target = edge["source"], edge["target"]
-            adjacency.setdefault(source, set()).add(target)
-            adjacency.setdefault(target, set())
-            reverse.setdefault(target, set()).add(source)
-            reverse.setdefault(source, set())
-        visited, ordered = set(), []
-        for start in sorted(adjacency):
-            stack = [(start, False)]
-            while stack:
-                node, expanded = stack.pop()
-                if expanded:
-                    ordered.append(node)
-                elif node not in visited:
-                    visited.add(node)
-                    stack.append((node, True))
-                    stack.extend((next, False) for next in sorted(adjacency[node], reverse=True) if next not in visited)
-        visited, components = set(), []
-        for start in reversed(ordered):
-            if start in visited:
-                continue
-            component, stack = [], [start]
-            while stack:
-                node = stack.pop()
-                if node in visited:
-                    continue
-                visited.add(node)
-                component.append(node)
-                stack.extend(reverse[node] - visited)
-            if len(component) > 1 or start in adjacency[start]:
-                components.append(sorted(component))
-        return sorted(components)

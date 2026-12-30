@@ -19,7 +19,7 @@ import sys
 import time
 
 from gtnh_data import Dataset
-from gtnh_data.matching import choice_resources
+from gtnh_data.matching import choice_resources, has_unresolved_input
 
 
 DEFAULT_REQUEST = {'max_depth': 12, 'max_processes': 300, 'max_paths': 8,
@@ -212,8 +212,7 @@ def validate_witness(dataset, case):
         for start, pid, target in zip(rr, pp, rr[1:]):
             process = dataset.get_process(pid)['item']
             receipt['processes'].append(process)
-            unresolved = connection.execute("SELECT 1 FROM records WHERE collection='processes' AND id=? AND "
-                + dataset._unresolved_input_clause(), (pid,)).fetchone() is not None
+            unresolved = has_unresolved_input(connection, pid)
             matched_slots = []
             if not unresolved:
                 for index, slot in enumerate(process['inputs']):

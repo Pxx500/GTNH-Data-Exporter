@@ -405,7 +405,7 @@ def summarize_acquisition(connection, resource_ids, *, snapshot_id, evidence_lim
     return result
 
 
-def _cycles(adjacency):
+def cyclic_components(adjacency):
     """Iterative two-pass components for the bounded discovered dependency graph."""
     seen, order = set(), []
     for start in sorted(adjacency):
@@ -477,7 +477,7 @@ def analyze_grounding(variants, known_source_ids, base_ids, discovery_complete, 
         for output in outputs:
             adjacency[output].update(required)
     cycles = []
-    for component in _cycles(adjacency):
+    for component in cyclic_components(adjacency):
         if not component & reachable:
             cycles.append({'resource_ids': sorted(component), 'status': 'unseeded_in_discovered_graph',
                            'external_dependency_ids': sorted(set().union(*(adjacency[r] for r in component)) - component)})

@@ -104,6 +104,7 @@ def _create_lookup_indexes(connection):
         "CREATE INDEX input_resource ON inputs(resource_id,process_id)",
         "CREATE INDEX input_group ON inputs(group_id,process_id) WHERE group_id IS NOT NULL",
         "CREATE INDEX input_process ON inputs(process_id)",
+        "CREATE INDEX input_wildcard ON inputs(resource_id) WHERE mode='wildcard'",
         "CREATE INDEX output_resource ON outputs(resource_id,process_id)",
         "CREATE INDEX source_resource ON source_outputs(resource_id,source_id)",
         "CREATE INDEX source_environment ON source_environments(environment_id,source_id)",
