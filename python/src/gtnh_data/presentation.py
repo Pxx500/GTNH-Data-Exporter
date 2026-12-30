@@ -1,7 +1,6 @@
 """MCP response detail without changing captured records or query semantics."""
 
 from collections import Counter
-from copy import deepcopy
 import hashlib
 import json
 
@@ -18,6 +17,15 @@ CONDITION_DEFAULTS = {'enabled': True, 'fake': False, 'hidden': False}
 
 def _encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def _copy_fact(value):
+    """Detach captured JSON without applying presentation rules to its keys."""
+    if isinstance(value, dict):
+        return {key: _copy_fact(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_copy_fact(child) for child in value]
+    return value
 
 
 def _table(rows):
@@ -45,7 +53,6 @@ def present(operation, result, detail='default'):
     """Build a detached MCP presentation of a completed dataset operation."""
     if detail not in DETAILS:
         raise DatasetError('detail must be default, extended or diagnostic')
-    answer = deepcopy(result)
     omissions, omitted_rows = Counter(), Counter()
 
     def omit(row, field, path):
@@ -53,6 +60,7 @@ def present(operation, result, detail='default'):
         omissions[f'{path}.{field}'.lstrip('.')] += 1
 
     def acquisition(value, path):
+        value = value.copy()
         # Lists are supporting evidence. Keep statuses, counts and qualifications
         for field in list(value):
             child = value[field]
@@ -61,7 +69,8 @@ def present(operation, result, detail='default'):
                 value[field + '_count'] = len(child)
                 omit(value, field, path)
             elif isinstance(child, dict):
-                acquisition(child, child_path)
+                value[field] = acquisition(child, child_path)
+        return value
 
     def coverage(rows, path):
         if detail != 'default':
@@ -81,20 +90,23 @@ def present(operation, result, detail='default'):
         return {'record_count': len(rows), 'status_counts': dict(Counter(row['status'] for row in rows)),
                 'groups': list(groups.values())}
 
-    def walk(value, path=''):
+    def project(value, path=''):
         if isinstance(value, list):
-            for row in value:
-                walk(row, path + '[]')
-            return
+            item_path = path + '[]'
+            return [project(row, item_path) for row in value]
         if not isinstance(value, dict):
-            return
+            return value
+        # Drop omitted subtrees before copying retained fields. Opaque facts
+        # remain detached without interpreting keys inside NBT or recipe data.
+        value = value.copy()
         is_resource = value.get('kind') in ('item', 'fluid') and 'id' in value and 'registry_name' in value
         if is_resource and detail == 'default':
             for field in RESOURCE_METADATA:
                 if field in value:
                     omit(value, field, path)
             if isinstance(value.get('acquisition_analysis'), dict):
-                acquisition(value['acquisition_analysis'], f'{path}.acquisition_analysis'.lstrip('.'))
+                value['acquisition_analysis'] = acquisition(
+                    value['acquisition_analysis'], f'{path}.acquisition_analysis'.lstrip('.'))
         if detail != 'diagnostic' and 'provenance' in value and 'id' in value:
             # Acquisition provenance contains interpreted qualifications, not capture metadata
             if not path.endswith('acquisition_analysis'):
@@ -111,11 +123,14 @@ def present(operation, result, detail='default'):
             value['mods'] = {'count': len(mods), 'core_versions': {
                 mod['id']: mod.get('version') for mod in mods if mod.get('id') in core}}
             omissions[f'{path}.mods[]'] += len(mods)
-        for field in list(value):
-            child = value[field]
+        for field, child in value.items():
+            if not isinstance(child, (dict, list)):
+                continue
+            if field in OPAQUE_FACTS:
+                value[field] = _copy_fact(child)
+                continue
             child_path = f'{path}.{field}'.lstrip('.')
-            if field not in OPAQUE_FACTS:
-                walk(child, child_path)
+            child = value[field] = project(child, child_path)
             if field == 'coverage' and isinstance(child, list) and all(
                     isinstance(row, dict) and 'domain' in row and 'status' in row for row in child):
                 value[field] = coverage(child, child_path)
@@ -127,8 +142,9 @@ def present(operation, result, detail='default'):
                     value[field] = retained
                 else:
                     value[field] = _table(child)
+        return value
 
-    walk(answer)
+    answer = project(result)
     _share_metadata(answer)
     answer.setdefault('presentation', {}).update(detail=detail, omitted_fields=dict(omissions),
                                                 omitted_rows=dict(omitted_rows))

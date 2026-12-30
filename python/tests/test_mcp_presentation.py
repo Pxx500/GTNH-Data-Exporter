@@ -17,6 +17,29 @@ from .mcp_response import expand_response
 
 
 class McpPresentationTests(unittest.TestCase):
+    def test_projection_detaches_nested_facts_and_preserves_opaque_keys(self):
+        captured = {'id': 'inner', 'provenance': {'source': [1]}, 'coverage': [{'domain': 'x', 'status': 'ok'}]}
+        item = resource('tagged')
+        item['nbt'] = {'tag': [captured]}
+        item['acquisition_analysis'] = {'provenance': {'initial_processing': {
+            'evidence': [captured], 'limit_reasons': ['depth']}}}
+        original = {'item': item, 'inputs': [captured], 'presentation': {'view': 'full'}}
+        baseline = deepcopy(original)
+        for detail in ('default', 'extended', 'diagnostic'):
+            answer = present('get_resource', original, detail)
+            nbt = answer['item']['nbt']['tag'][0]
+            self.assertEqual(nbt, captured)
+            nbt['provenance']['source'].append(2)
+            answer['inputs'][0]['coverage'].clear()
+            facts = answer['item']['acquisition_analysis']['provenance']['initial_processing']
+            facts['limit_reasons'].clear()
+            if detail == 'default':
+                self.assertEqual(facts['evidence_count'], 1)
+                self.assertNotIn('evidence', facts)
+            else:
+                facts['evidence'].clear()
+            self.assertEqual(original, baseline)
+
     def test_captured_condition_defaults_are_scoped_without_inventing_unknown_flags(self):
         defaults = {'enabled': True, 'fake': False, 'hidden': False}
         recipes = [process('normal', [], ['target'], conditions={**defaults, 'cleanroom': True}),
