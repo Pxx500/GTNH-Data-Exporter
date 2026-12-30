@@ -19,7 +19,7 @@ from functools import lru_cache
 from heapq import heappush
 from pathlib import Path
 
-from .artifacts import DatasetError
+from .artifacts import DatasetError, signature_json
 from .balance import quantity
 from .matching import choice_resources, consumes, match_key
 from .material_frontier import ExpansionQueue, Frontier
@@ -91,7 +91,7 @@ def status(dataset):
     try:
         with closing(sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True)) as connection:
             metadata = dict(connection.execute('SELECT key,value FROM metadata'))
-        if metadata.get('manifest') != dataset._manifest_json or metadata.get('analysis_version') != str(ANALYSIS_VERSION):
+        if not dataset._matches_manifest(metadata.get('manifest')) or metadata.get('analysis_version') != str(ANALYSIS_VERSION):
             return dict(result, status='incompatible', reason='Snapshot manifest or flow analysis version differs')
         return dict(result, status='ready', size_bytes=path.stat().st_size,
                     prepared_seconds=float(metadata['prepared_seconds']), counts=json.loads(metadata['counts']))
@@ -114,6 +114,7 @@ def _prepare_processes(dataset, source, prepared, counts):
     matches, fingerprints = {}, {}
     counts['unresolved_inputs'] = counts['unresolved_outputs'] = 0
     process_rows, input_rows, output_rows, match_rows = [], [], [], []
+    requirement_rows = []
     pending_matches = {}
 
     def flush():
@@ -121,6 +122,8 @@ def _prepare_processes(dataset, source, prepared, counts):
         prepared.executemany('INSERT INTO inputs VALUES(?,?,?)', input_rows)
         prepared.executemany('INSERT INTO outputs VALUES(?,?,?)', output_rows)
         prepared.executemany('INSERT INTO matches VALUES(?,?)', match_rows)
+        prepared.executemany('INSERT INTO input_requirements VALUES(?,?,?,?)', requirement_rows)
+        requirement_rows.clear()
         process_rows.clear()
         input_rows.clear()
         output_rows.clear()
@@ -156,13 +159,17 @@ def _prepare_processes(dataset, source, prepared, counts):
                 return None
         if not effects:
             return None
-        signature = json.dumps({'role': role, 'accepted_resource_effects': [
-            [rid, sorted(effects[rid])] for rid in sorted(effects)]}, sort_keys=True, separators=(',', ':'))
+        signature = signature_json({'role': role, 'accepted_resource_effects': [
+            [rid, sorted(effects[rid])] for rid in sorted(effects)]})
         prepared.execute('INSERT OR IGNORE INTO requirement_classes(signature) VALUES(?)', (signature,))
         return prepared.execute('SELECT id FROM requirement_classes WHERE signature=?', (signature,)).fetchone()[0]
 
     # Match IDs are stable across flushes. Bound both the entry count and retained key size.
     cached_class = lru_cache(maxsize=4096)(requirement_class)
+
+    def ratio(value):
+        # Integer declarations already have a reduced representation
+        return (value, 1) if type(value) is int else quantity(value).as_integer_ratio()
 
     def prepare_slot(slot):
         predicates = []
@@ -180,14 +187,14 @@ def _prepare_processes(dataset, source, prepared, counts):
             if not complete:
                 continue
             try:
-                amount = quantity(choice['amount'])
-                chance = quantity(choice.get('consumption_chance', slot.get('consumption_chance', 1)))
+                amount = ratio(choice['amount'])
+                chance = ratio(choice.get('consumption_chance', slot.get('consumption_chance', 1)))
             except (ValueError, TypeError):
                 complete = False
                 continue
             if mid is not None:
                 sensitive = match.get('nbt_sensitive', match['mode'] not in ('ore_dict', 'unified'))
-                effect = (amount.numerator, amount.denominator, chance.numerator, chance.denominator, bool(sensitive))
+                effect = (*amount, *chance, bool(sensitive))
                 predicates.append((mid, effect))
         if not complete or not predicates:
             return slot_matches, None
@@ -198,7 +205,7 @@ def _prepare_processes(dataset, source, prepared, counts):
         record = json.loads(row['payload'])
         captured = {key: value for key, value in record.items() if key != 'id'}
         captured['provenance'] = {key: value for key, value in record['provenance'].items() if key != 'index'}
-        fingerprint = hashlib.sha256(json.dumps(captured, sort_keys=True, separators=(',', ':')).encode()).digest()
+        fingerprint = hashlib.sha256(signature_json(captured).encode()).digest()
         representative = fingerprints.setdefault(fingerprint, record['id'])
         eligible = record['executable'] is not False and record['conditions'].get('dynamic_output') != 'unresolved'
         if record['conditions'].get('dynamic_output') == 'unresolved':
@@ -218,8 +225,7 @@ def _prepare_processes(dataset, source, prepared, counts):
                 slot_matches, class_id = prepare_slot(slot)
                 input_rows.extend((record['id'], si, mid) for mid in sorted(slot_matches))
                 counts['inputs'] += len(slot_matches)
-                prepared.execute('INSERT INTO input_requirements VALUES(?,?,?,?)',
-                    (record['id'], si, class_id, 'complete' if class_id is not None else 'unresolved'))
+                requirement_rows.append((record['id'], si, class_id, 'complete' if class_id is not None else 'unresolved'))
                 counts['requirement_slots'] += 1
                 counts['unresolved_requirement_slots'] += int(class_id is None)
             for oi, output in enumerate(record['outputs']):
@@ -306,7 +312,7 @@ def rebuild(dataset):
             ''')
             _store_graph(prepared, counts)
             elapsed = time.perf_counter() - before
-            prepared.executemany('INSERT INTO metadata VALUES(?,?)', [('manifest', dataset._manifest_json),
+            prepared.executemany('INSERT INTO metadata VALUES(?,?)', [('manifest', dataset._read_manifest(source)),
                 ('analysis_version', str(ANALYSIS_VERSION)), ('prepared_seconds', str(elapsed)),
                 ('counts', json.dumps(counts))])
         os.replace(temporary, path)
@@ -650,13 +656,21 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
 
         handle._ordered = list(jobs.values())
         known_classes, settled_classes = set(), set()
+        # Fetch exactly the endpoint slots in one pass. Each inspected slot
+        # still consumes the same search budget in encounter order.
+        requirements = connection.execute("""
+            SELECT r.class_id,r.status FROM json_each(?) j
+            LEFT JOIN input_requirements r ON r.process_id=json_extract(j.value,'$[0]')
+                AND r.slot=json_extract(j.value,'$[1]')
+            ORDER BY j.key
+        """, (json.dumps(list(jobs)),))
         for key, job in jobs.items():
             if not class_charge('prepared_slot_lookups'):
                 break
-            row = connection.execute('SELECT class_id,status FROM input_requirements WHERE process_id=? AND slot=?', key).fetchone()
+            row = next(requirements)
             if not class_charge('prepared_slot_rows') or not class_charge('class_assignment_work', 2):
                 break
-            if row is not None and row[1] == 'complete' and row[0] is not None:
+            if row[1] == 'complete' and row[0] is not None:
                 job['class'] = ('prepared', row[0])
                 known_classes.add(row[0])
             else:
@@ -672,6 +686,8 @@ def _search_steps(handle, dataset, canonical, start_id, target_id, max_depth, ma
         distance_weight = 3 if len(jobs) > min(max_paths, distinct) else 0
         classes['remaining_hop_weight'] = distance_weight
         scoring = MaterialScoring(canonical, connection, search, start_id, distance_weight)
+        if target_entries:
+            scoring.prepare(target_entries, target_id)
         for pid, si, input_id, position, distance in target_entries:
             job = jobs[pid, si]
             if distance + 1 > max_depth:

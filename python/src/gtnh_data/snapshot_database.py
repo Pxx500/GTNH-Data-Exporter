@@ -16,12 +16,13 @@ def build_database(source, manifest, temporary):
         connection.execute("PRAGMA page_size=16384")
         _create_schema(connection)
         connection.execute("INSERT INTO metadata VALUES('manifest',?)", (_json(manifest),))
+        decode = json.JSONDecoder(parse_constant=invalid_constant).decode
         for collection in COLLECTIONS:
             filename = f"{collection}.jsonl.gz"
             expected = manifest["files"][filename]
             for count, line in verified_lines(source / filename, expected):
                 try:
-                    record = json.loads(line, parse_constant=invalid_constant)
+                    record = decode(line)
                     validate_record(collection, record)
                     _insert_record(connection, collection, record)
                 except (ValueError, TypeError, KeyError, sqlite3.Error) as exc:

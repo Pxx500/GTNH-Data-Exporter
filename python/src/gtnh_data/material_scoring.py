@@ -2,6 +2,8 @@
 
 import json
 
+from .artifacts import DatasetError
+
 
 _RECOVERY_FAMILIES = frozenset(('gregtech:gt.recipe.macerator', 'gregtech:gt.recipe.arcfurnace',
                                 'gregtech:gt.recipe.alloysmelter'))
@@ -59,15 +61,20 @@ class Predecessors:
                 search['distance_pruned_states'] += pruned
                 return ordered
 
-        candidates = []
+        eligible = []
         pruned = 0
-        for pid, _, source, position, distance in self.entries:
+        for row in self.entries:
+            pid, _, source, position, distance = row
             if source in resources or pid in processes:
                 continue
             if distance >= remaining:
                 pruned += 1
                 continue
-            candidates.append(scoring.candidate(source, resources[-1], position, pid, distance, reference))
+            eligible.append(row)
+        if eligible:
+            scoring.prepare(eligible, resources[-1])
+        candidates = [scoring.candidate(source, resources[-1], position, pid, distance, reference)
+                      for pid, _, source, position, distance in eligible]
         ordered = tuple(scoring.ordered_candidates(candidates, reference)) if candidates else ()
         search['distance_pruned_states'] += pruned
         partial = search['partial_expansion']
@@ -110,30 +117,71 @@ class MaterialScoring:
         self.hints = {}
         self.scores = {}
         self.candidates = {}
-        self.source_materials = self.material_for(start_id)
         self.distance_weight = distance_weight
+        self.prepare([], start_id)
+        self.source_materials = self.material_for(start_id)
 
-    def material_hint_for(self, rid):
-        if rid in self.hints:
-            return self.hints[rid]
-        self.evidence['prepared_resource_lookups'] += 1
-        tokens, basis = self.prepared.execute('SELECT materials,material_basis FROM resources WHERE id=?', (rid,)).fetchone()
-        form = None
-        if basis == 'opaque':
-            kind, _, prefix, _ = self.resource_role(rid)
-            form = kind, prefix
-        self.hints[rid] = frozenset(json.loads(tokens)), basis, form
-        return self.hints[rid]
+    def prepare(self, entries, dest):
+        """Read only evidence needed by this batch of eligible edges."""
+        processes = {row[0] for row in entries if row[0] not in self.families}
+        if processes:
+            self.families.update(self.prepared.execute("""
+                SELECT id,family FROM processes WHERE id IN (SELECT value FROM json_each(?))
+            """, (json.dumps(list(processes)),)))
+            if any(pid not in self.families for pid in processes):
+                raise DatasetError('Missing prepared process family')
+
+        resources = {row[2] for row in entries if row[2] not in self.hints}
+        if dest not in self.hints:
+            resources.add(dest)
+        roles = set()
+        for pid, _, source, _, _ in entries:
+            if self.families[pid] in _RECOVERY_FAMILIES:
+                roles.add(source)
+                roles.add(dest)
+        pending = []
+        if resources:
+            pending = self.prepared.execute("""
+                SELECT id,materials,material_basis FROM resources WHERE id IN (SELECT value FROM json_each(?))
+            """, (json.dumps(list(resources)),)).fetchall()
+            if len(pending) != len(resources):
+                raise DatasetError('Missing prepared material evidence')
+            roles.update(rid for rid, _, basis in pending if basis == 'opaque')
+
+        roles.difference_update(self.resource_facts)
+        if roles:
+            rows = self.canonical.execute("""
+                SELECT id,json_extract(payload,'$.kind'),
+                    json_extract(payload,'$.material_facts.association.primary.material.name'),
+                    json_extract(payload,'$.material_facts.association.prefix'),
+                    json_extract(payload,'$.material_facts.association.has_explicit_composition')
+                FROM records WHERE collection='resources' AND id IN (SELECT value FROM json_each(?))
+            """, (json.dumps(list(roles)),))
+            self.resource_facts.update((row[0], row[1:]) for row in rows)
+            if any(rid not in self.resource_facts for rid in roles):
+                raise DatasetError('Missing canonical resource evidence')
+
+        # Keep lookup counters in units of distinct facts, independent of SQL batching.
+        self.recovery['recipe_family_lookups'] += len(processes)
+        self.recovery['resource_fact_lookups'] += len(roles)
+        self.evidence['prepared_resource_lookups'] += len(pending)
+        self._new_families = processes
+        self._new_roles = roles
+        for rid, tokens, basis in pending:
+            form = None
+            if basis == 'opaque':
+                kind, _, prefix, _ = self.resource_role(rid)
+                form = kind, prefix
+            self.hints[rid] = frozenset(json.loads(tokens)), basis, form
 
     def material_for(self, rid):
-        return self.material_hint_for(rid)[0]
+        return self.hints[rid][0]
 
     def recipe_family(self, pid):
-        if pid in self.families:
+        if pid in self._new_families:
+            self._new_families.remove(pid)
+        else:
             self.recovery['recipe_family_cache_hits'] += 1
-            return self.families[pid]
-        self.recovery['recipe_family_lookups'] += 1
-        self.families[pid] = self.prepared.execute('SELECT family FROM processes WHERE id=?', (pid,)).fetchone()[0]
         return self.families[pid]
 
     def machine_order(self, pid):
@@ -141,15 +189,10 @@ class MaterialScoring:
         return 0 if family == 'gregtech:gt.recipe.blastfurnace' else 2 if family == 'gregtech:gt.recipe.primitiveblastfurnace' else 1
 
     def resource_role(self, rid):
-        if rid in self.resource_facts:
+        if rid in self._new_roles:
+            self._new_roles.remove(rid)
+        else:
             self.recovery['resource_fact_cache_hits'] += 1
-            return self.resource_facts[rid]
-        self.recovery['resource_fact_lookups'] += 1
-        self.resource_facts[rid] = tuple(self.canonical.execute('''SELECT json_extract(payload,'$.kind'),
-            json_extract(payload,'$.material_facts.association.primary.material.name'),
-            json_extract(payload,'$.material_facts.association.prefix'),
-            json_extract(payload,'$.material_facts.association.has_explicit_composition')
-            FROM records WHERE collection='resources' AND id=?''', (rid,)).fetchone())
         return self.resource_facts[rid]
 
     def recovery_penalty(self, pid, source, dest):
@@ -195,7 +238,7 @@ class MaterialScoring:
         key = source, dest, position, pid
         if key in self.scores:
             return self.scores[key]
-        left, right = self.material_hint_for(source), self.material_hint_for(dest)
+        left, right = self.hints[source], self.hints[dest]
         discontinuity = material_comparison(left, right)
         self.evidence['comparisons'] += 1
         self.evidence['uncertain_disjoint_comparisons'] += int(

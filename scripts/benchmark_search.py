@@ -1,14 +1,16 @@
 """Snapshot-bound, read-only recipe search benchmark.
 
-The CLI accepts DATABASE MANIFEST OUTPUT_DIRECTORY. Fixed-work runs use one
-unchanged synchronous request. Wall-time checkpoints continue one live material
-search job and retain actual active time separately from requested budgets.
+The CLI accepts DATABASE MANIFEST OUTPUT_DIRECTORY. Fixed-work runs repeat
+the same synchronous request on a fresh and then warmed handle. Wall-time
+checkpoints continue one live material search job and retain actual active
+time separately from requested budgets.
 """
 
 
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -22,11 +24,9 @@ from gtnh_data import Dataset
 from gtnh_data.matching import choice_resources, has_unresolved_input
 
 
-DEFAULT_REQUEST = {'max_depth': 12, 'max_processes': 300, 'max_paths': 8,
-                   'required_resource_ids': None, 'excluded_resource_ids': None,
-                   'excluded_group_ids': None, 'max_extra_steps': 6, 'min_tier': None,
-                   'max_tier': None, 'unknown_tier_policy': 'exclude',
-                   'path_selection': 'diverse', 'view': 'full', 'terminal_artifact_policy': 'allow'}
+DEFAULT_REQUEST = {key: parameter.default
+                   for key, parameter in inspect.signature(Dataset.trace_processes).parameters.items()
+                   if parameter.default is not inspect.Parameter.empty}
 
 
 def sha256(path):
@@ -110,12 +110,15 @@ def evaluate_result(case, result, baseline):
 
     paths, old_paths = result['paths'], baseline['paths']
     keys, old_keys = {key(path) for path in paths}, {key(path) for path in old_paths}
-    expected, request = case.get('expected', {}), case['request']
+    expected, request = case.get('expected', {}), _request(case['request'])
     processes = {process['id']: process for process in result['processes']}
     families = [{'families': [processes.get(id, {}).get('family') for id in path['process_ids']]}
                 for path in paths]
+    # Overview intentionally omits slot witnesses. Unavailable coverage must
+    # not appear as zero recall or as a missing expected branch.
+    branches = None if request['view'] == 'overview' else result['branch_coverage']
     represented = {(branch['target_process_id'], branch['slot_index'])
-                   for branch in result['branch_coverage'] if branch.get('path_indices')}
+                   for branch in branches or () if branch.get('path_indices')}
     expected_jobs = {tuple(job) for job in expected.get('target_jobs', [])}
     witness = expected.get('witness')
     errors = []
@@ -132,7 +135,7 @@ def evaluate_result(case, result, baseline):
             errors.append(f'path {index} violates endpoint, depth or simple-spine contract')
     if paths and key(result['route']) != key(paths[0]):
         errors.append('route differs from first returned path')
-    for branch in result['branch_coverage']:
+    for branch in branches or ():
         if any(type(index) is not int or not 0 <= index < len(paths)
                or paths[index]['process_ids'][-1] != branch['target_process_id']
                for index in branch.get('path_indices', [])):
@@ -164,7 +167,8 @@ def evaluate_result(case, result, baseline):
         'resource_sequence_path_indices': story_indices,
         'first_route_contains_resource_sequence': 0 in story_indices,
         'family_sequence_path_indices': indices(families, expected.get('family_sequence'), 'families'),
-        'target_jobs': {'represented': len(represented), 'total': len(result['branch_coverage']),
+        'target_jobs': None if branches is None else {
+                        'represented': len(represented), 'total': len(branches),
                         'expected': len(expected_jobs),
                         'expected_recall': len(represented & expected_jobs) / len(expected_jobs) if expected_jobs else None,
                         'missing_expected': sorted(expected_jobs - represented)},
@@ -172,7 +176,7 @@ def evaluate_result(case, result, baseline):
         'search_numeric_deltas': {name: value - previous_counters[name]
                                  for name, value in current_counters.items() if name in previous_counters},
         'path_details': result.get('path_details', []),
-        'search': result['search'], 'branch_coverage': result['branch_coverage'],
+        'search': result['search'], 'branch_coverage': branches,
         'limit_reasons': result['limit_reasons'], 'structural_errors': errors}
 
 
@@ -342,6 +346,7 @@ def run_benchmark(database, manifest_path, output, *, repeats=1, preflight_only=
               'regime': manifest['regime'], 'database': str(database), 'binding': manifest['binding'],
               'python': sys.version, 'platform': platform.platform(), 'source_sha256': source_hashes,
               'cold_definition': 'fresh Dataset handle per run, OS filesystem cache not flushed',
+              'warm_definition': 'second synchronous trace with the same request and Dataset handle',
               'memory': None, 'memory_scope': 'not sampled to avoid adding observers to the trace window',
               'preflight': {'prepared_index': status, 'cases': [], 'seconds': None}, 'runs': []}
 
@@ -393,22 +398,31 @@ def run_benchmark(database, manifest_path, output, *, repeats=1, preflight_only=
                         save()
                         raise ValueError(report['error'])
                     continue
-                before = time.perf_counter()
                 try:
+                    before = time.perf_counter()
                     result = current.trace_processes(**case['request'])
+                    elapsed = time.perf_counter() - before
+                    raw_path = output / f"{case['name']}-{repeat + 1:02d}-response.json"
+                    raw_path.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+                    if result['snapshot_id'] != manifest['binding']['snapshot_id']:
+                        raise ValueError('trace returned a different snapshot')
+                    metrics = evaluate_result(case, result, baselines[case['name']])
+                    expected = {key: result[key] for key in ('snapshot_id', 'paths', 'route', 'limit_reasons', 'truncated')}
+                    del result
+                    before = time.perf_counter()
+                    warm = current.trace_processes(**case['request'])
+                    warm_elapsed = time.perf_counter() - before
+                    for field, value in expected.items():
+                        if value != warm[field]:
+                            raise ValueError(f'warm trace changed {field}')
+                    del warm
                 except Exception as error:
                     report.update(status='failed', error=f"{case['name']}: {type(error).__name__}: {error}")
                     save()
                     raise
-                elapsed = time.perf_counter() - before
-                raw_path = output / f"{case['name']}-{repeat + 1:02d}-response.json"
-                raw_path.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
-                if result['snapshot_id'] != manifest['binding']['snapshot_id']:
-                    raise ValueError('trace returned a different snapshot')
-                metrics = evaluate_result(case, result, baselines[case['name']])
                 report['runs'].append({'case': case['name'], 'repeat': repeat + 1,
                     'request': case['request'], 'effective_request': _request(case['request']),
-                    'dataset_open_seconds': open_seconds, 'trace_seconds': elapsed,
+                    'dataset_open_seconds': open_seconds, 'trace_seconds': elapsed, 'warm_trace_seconds': warm_elapsed,
                     'response': raw_path.name, 'response_sha256': sha256(raw_path), 'metrics': metrics})
                 save()
     report['protected_sha256_before'] = protected
@@ -422,9 +436,11 @@ def run_benchmark(database, manifest_path, output, *, repeats=1, preflight_only=
     for case in manifest['cases']:
         times = [row['trace_seconds'] for row in report['runs'] if row['case'] == case['name'] and 'trace_seconds' in row]
         if times:
+            warm = [row['warm_trace_seconds'] for row in report['runs'] if row['case'] == case['name']]
             report['timing_summary'].append({'case': case['name'], 'samples': len(times),
                 'trace_seconds_min': min(times), 'trace_seconds_median': statistics.median(times),
-                'trace_seconds_max': max(times)})
+                'trace_seconds_max': max(times), 'warm_trace_seconds_min': min(warm),
+                'warm_trace_seconds_median': statistics.median(warm), 'warm_trace_seconds_max': max(warm)})
     save()
     if not report['inputs_unchanged'] or not report['sources_unchanged']:
         raise ValueError('benchmark inputs or source changed during invocation, see receipt')

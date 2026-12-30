@@ -618,6 +618,23 @@ class DatasetTests(unittest.TestCase):
         self.assertTrue(replace_before_decode.changed)
         self.assertEqual(db.get_resource('verified')['item']['id'], 'verified')
 
+    def test_snapshot_binding_checks_the_entire_manifest_even_for_the_same_id(self):
+        capture = snapshot(self.root / 'capture', resources=[resource('a')])
+        path = capture / 'manifest.json'
+        manifest = json.loads(path.read_text())
+        manifest['pack']['config'] = '?' * 70000 + 'A'
+        path.write_text(json.dumps(manifest))
+        first = Dataset.import_snapshot(capture, self.root / 'index.sqlite')
+        self.assertEqual(first.status()['manifest'], manifest)
+        self.assertEqual(first.flow_index_status()['status'], 'ready')
+        manifest['pack']['config'] = '?' * 70000 + 'B'
+        path.write_text(json.dumps(manifest))
+        second = Dataset.import_snapshot(capture, first.path)
+        self.assertEqual(first.snapshot_id, second.snapshot_id)
+        with self.assertRaisesRegex(DatasetError, 'replaced'):
+            first.get_resource('a')
+        self.assertEqual(second.status()['manifest'], manifest)
+
     def test_import_publishes_only_after_preparing_a_matching_graph(self):
         database = self.root / 'index.sqlite'
         original = snapshot(self.root / 'first', id='A', resources=[resource('a'), resource('b')],

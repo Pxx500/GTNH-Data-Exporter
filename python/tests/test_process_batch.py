@@ -100,12 +100,13 @@ class ProcessBatchTests(unittest.TestCase):
         @contextmanager
         def traced_connection():
             with connect() as connection:
+                self.assertTrue(connection.in_transaction)
                 connection.set_trace_callback(statements.append)
                 yield connection
 
         with patch.object(dataset, '_connect', side_effect=traced_connection) as opened:
             result = dataset.get_processes(ids)
         opened.assert_called_once_with()
-        self.assertEqual([sql.split()[0].upper() for sql in statements], ['BEGIN', 'SELECT', 'SELECT', 'COMMIT'])
+        self.assertEqual([sql.split()[0].upper() for sql in statements], ['SELECT', 'SELECT', 'COMMIT'])
         self.assertEqual([row['item']['id'] for row in result['items']], ids)
         self.assertEqual(len(result['resources']), 50)

@@ -63,7 +63,7 @@ class SnapshotRegistry:
                 if row is None:
                     raise DatasetError(f'Unknown snapshot ID: {snapshot_id}. Call list_snapshots')
                 dataset = Dataset(self.directory / row['directory'] / 'index.sqlite')
-                if dataset.snapshot_id != snapshot_id or dataset._manifest_json != row['manifest']:
+                if dataset.snapshot_id != snapshot_id or not dataset._matches_manifest(row['manifest']):
                     raise DatasetError('Registered snapshot was replaced')
                 self._datasets[snapshot_id] = dataset
             self._recent[snapshot_id] = dataset
@@ -118,7 +118,7 @@ class SnapshotRegistry:
                 database = staging / 'index.sqlite'
                 self._backup(source.path, database)
                 copied = Dataset(database)
-                if copied._manifest_json != source._manifest_json:
+                if copied._manifest_digest != source._manifest_digest:
                     raise DatasetError('Source snapshot changed during registration. Retry with an immutable index')
                 if source.flow_index_status()['status'] == 'ready':
                     self._backup(index_path(source), index_path(copied))
@@ -128,6 +128,7 @@ class SnapshotRegistry:
                 manifest = status['manifest']
                 with copied._connect() as connection:
                     verify_copy(connection, manifest, status['counts'])
+                    manifest_json = copied._read_manifest(connection)
                 pack = {key: value for key, value in manifest['pack'].items()
                         if value is None or isinstance(value, (str, int, float, bool))}
                 mods = manifest['pack'].get('mods', [])
@@ -147,7 +148,7 @@ class SnapshotRegistry:
                     if destination.exists():
                         raise DatasetError('Snapshot storage destination already exists')
                     connection.execute('INSERT INTO snapshots VALUES(?,?,?,?,?)',
-                        (copied.snapshot_id, name.strip(), copied._manifest_json, _json(summary), directory))
+                        (copied.snapshot_id, name.strip(), manifest_json, _json(summary), directory))
                     os.rename(staging, destination)
             return {'snapshot': summary, 'created': True}
         except (OSError, sqlite3.Error) as error:
@@ -155,7 +156,7 @@ class SnapshotRegistry:
 
     @staticmethod
     def _existing(row, source):
-        if row['manifest'] != source._manifest_json:
+        if not source._matches_manifest(row['manifest']):
             raise DatasetError(f'Snapshot ID {source.snapshot_id} already has different contents. Existing data was preserved')
         return {'snapshot': json.loads(row['summary']), 'created': False}
 

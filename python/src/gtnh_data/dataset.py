@@ -52,13 +52,11 @@ class Dataset:
         if not self.path.is_file():
             raise DatasetError(f"No imported dataset at {self.path}")
         with self._connect() as connection:
-            row = connection.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
-            if row is None:
-                raise DatasetError("Database has no snapshot manifest")
-            self._manifest_json = row[0]
-            manifest = json.loads(self._manifest_json)
+            raw = self._read_manifest(connection)
+            manifest = json.loads(raw)
             self.snapshot_id = manifest["snapshot_id"]
-            self._generation = hashlib.sha256(self._manifest_json.encode('utf-8')).hexdigest()[:32]
+            self._manifest_digest = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+            self._generation = self._manifest_digest[:32]
             # Keep mod evidence, but release the much larger configuration inventory
             pack = manifest.get("pack")
             mods = pack.get("mods") if isinstance(pack, dict) else None
@@ -72,16 +70,40 @@ class Dataset:
         matches = [mod for mod in self._manifest_mods if mod.get('id') == mod_id]
         return deepcopy(matches[0]) if len(matches) == 1 else {}
 
+    @staticmethod
+    def _read_manifest(connection):
+        row = connection.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
+        if row is None:
+            raise DatasetError("Database has no snapshot manifest")
+        return row[0]
+
+    def _matches_manifest(self, raw):
+        return isinstance(raw, str) and hashlib.sha256(raw.encode('utf-8')).hexdigest() == self._manifest_digest
+
+    def _verify_binding(self, connection):
+        # The canonical database stores UTF-8. Stream the complete manifest so
+        # validation needs neither a retained copy nor a large temporary string.
+        row = connection.execute("SELECT rowid FROM metadata WHERE key='manifest' AND typeof(value)='text'").fetchone()
+        if row is not None:
+            digest = hashlib.sha256()
+            with connection.blobopen('metadata', 'value', row[0], readonly=True) as blob:
+                while block := blob.read(65536):
+                    digest.update(block)
+            if digest.hexdigest() == self._manifest_digest:
+                return
+        raise DatasetError("Dataset was replaced. Open a new handle for its snapshot")
+
     @contextmanager
     def _connect(self):
         connection = sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True)
         connection.row_factory = sqlite3.Row
         try:
-            if hasattr(self, "snapshot_id"):
-                row = connection.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()
-                if row is None or row[0] != self._manifest_json:
-                    raise DatasetError("Dataset was replaced. Open a new handle for its snapshot")
-            yield connection
+            # Bind validation and all reads to the same SQLite snapshot
+            with connection:
+                connection.execute('BEGIN')
+                if hasattr(self, '_manifest_digest'):
+                    self._verify_binding(connection)
+                yield connection
         except sqlite3.Error as exc:
             raise DatasetError(f"Cannot read dataset: {exc}") from exc
         finally:
@@ -192,8 +214,7 @@ class Dataset:
                 or any(not isinstance(rid, str) or not rid.strip() for rid in path_resource_ids)):
             raise DatasetError('path_resource_ids must contain one more resource ID than process IDs')
         items, resource_ids = [], set(path_resource_ids or [])
-        with self._connect() as connection, connection:
-            connection.execute('BEGIN')
+        with self._connect() as connection:
             for i, record in enumerate(self._ordered_records(connection, 'processes', ids)):
                 entry = {**self._process_inspection(record), 'recipe_tier': self._recipe_tier(record)}
                 if path_resource_ids is not None:
@@ -237,7 +258,7 @@ class Dataset:
         with self._connect() as connection:
             counts = {collection: connection.execute("SELECT COUNT(*) FROM records WHERE collection=?", (collection,)).fetchone()[0] for collection in COLLECTIONS}
             coverage = [json.loads(row[0]) for row in connection.execute("SELECT payload FROM records WHERE collection='coverage' ORDER BY id")]
-            return {"snapshot_id": self.snapshot_id, "manifest": json.loads(self._manifest_json), "counts": counts, "coverage": coverage}
+            return {"snapshot_id": self.snapshot_id, "manifest": json.loads(self._read_manifest(connection)), "counts": counts, "coverage": coverage}
 
     def find_resources(self, *, q="", kind=None, offset=0, limit=50, scope=None, profile_id=None, include_acquisition=True):
         """Return ranked resource records, optionally skipping acquisition analysis after pagination."""

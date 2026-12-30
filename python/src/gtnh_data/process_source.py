@@ -83,8 +83,7 @@ def inspect_process_source(dataset, id):
     """Trace a declaration to captured code identifiers without resolving source files."""
     if not isinstance(id, str) or not id.strip():
         raise DatasetError('id must be a nonempty process ID')
-    with dataset._connect() as connection, connection:
-        connection.execute('BEGIN')
+    with dataset._connect() as connection:
         process = dataset._record(connection, 'processes', id)
         ids = [row['resource_id'] for row in process['outputs'][:_OUTPUT_LIMIT]]
         outputs = [_output(row) for row in dataset._ordered_records(connection, 'resources', ids)]

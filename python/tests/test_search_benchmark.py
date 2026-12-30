@@ -119,12 +119,29 @@ class SearchBenchmarkTests(unittest.TestCase):
             self.assertEqual(proof['processes'], recipes)
             self.assertEqual(len(proof['processes'][0]['inputs']), 2)
             self.assertEqual(report['runs'][0]['metrics']['expected_witness_path_indices'], [0])
+            self.assertGreaterEqual(report['runs'][0]['warm_trace_seconds'], 0)
+            self.assertEqual(report['timing_summary'][0]['warm_trace_seconds_median'],
+                             report['runs'][0]['warm_trace_seconds'])
             self.assertTrue(report['inputs_unchanged'])
             self.assertEqual(protected, {p: p.read_bytes() for p in protected})
             saved = json.loads((root / 'run' / report['runs'][0]['response']).read_text())
             self.assertEqual(saved['snapshot_id'], 'fixture')
             with self.assertRaises(FileExistsError):
                 benchmark.run_benchmark(dataset.path, path, root / 'run')
+
+    def test_overview_benchmark_uses_trace_defaults_and_reports_omitted_slot_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            dataset = Dataset.import_snapshot(snapshot(root / 'snapshot',
+                resources=[resource('start'), resource('target')],
+                processes=[process('make', [slot(choice('start'))], ['target'])]), root / 'index.sqlite')
+            request = dict(start_id='start', target_id='target', path_selection='material', view='overview')
+            result = dataset.trace_processes(**request)
+            metrics = benchmark.evaluate_result({'request': request}, result, result)
+            self.assertEqual(metrics['structural_errors'], [])
+            self.assertIsNone(metrics['target_jobs'])
+            self.assertIsNone(metrics['branch_coverage'])
+            self.assertEqual(benchmark._request(request)['max_paths'], dataset._trace_request(**request)['max_paths'])
 
     def test_manifest_binds_saved_query_and_requires_material_wall_time_checkpoints(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -3,7 +3,7 @@
 import json
 from fractions import Fraction
 
-from .artifacts import DatasetError
+from .artifacts import DatasetError, signature_json
 
 
 _DYNAMIC_INPUT = """(json_type(payload,'$.conditions.dynamic_inputs')='text'
@@ -48,7 +48,7 @@ def unresolved_producers(connection, resource_ids):
 
 
 def match_key(choice):
-    return json.dumps({'resource_id': choice.get('resource_id'), 'match': choice['match']}, sort_keys=True, separators=(',', ':'))
+    return signature_json({'resource_id': choice.get('resource_id'), 'match': choice['match']})
 
 
 def consumes(slot, choice):

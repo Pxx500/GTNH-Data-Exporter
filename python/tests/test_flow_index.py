@@ -50,6 +50,32 @@ def recovery_fixture(root, *, explicit=True):
 
 
 class PredecessorTests(unittest.TestCase):
+    def test_scoring_reads_each_kind_of_evidence_once_per_batch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inputs = [f'feed{i}' for i in range(120)]
+            rows = [resource(rid) for rid in [*inputs, 'target']]
+            recipes = [process('make-' + rid, [slot(choice(rid))], ['target'],
+                               family='gregtech:gt.recipe.macerator') for rid in inputs]
+            data = Dataset.import_snapshot(snapshot(root / 'capture', resources=rows, processes=recipes),
+                                           root / 'index.sqlite')
+            with data._connect() as canonical, closing(sqlite3.connect(flow_index.index_path(data))) as prepared:
+                search = {}
+                MaterialScoring.initialize_metrics(search)
+                scoring = MaterialScoring(canonical, prepared, search, inputs[0], 0)
+                queries = []
+                canonical.set_trace_callback(queries.append)
+                prepared.set_trace_callback(queries.append)
+                entries = [('make-' + rid, 0, rid, 0, 0) for rid in inputs]
+                for _ in range(2):
+                    scoring.prepare(entries, 'target')
+                    for pid, _, rid, position, _ in entries:
+                        scoring.penalty(rid, 'target', position, pid)
+                self.assertEqual(len(queries), 3)
+                self.assertEqual(search['recovery_preference']['recipe_family_lookups'], len(inputs))
+                self.assertEqual(search['recovery_preference']['resource_fact_lookups'], len(rows))
+                self.assertEqual(search['material_evidence']['prepared_resource_lookups'], len(rows))
+
     def test_orders_share_only_eligible_continuations(self):
         rows = [(f'p{i}', 0, f'r{i}', 0, i % 3) for i in range(60)]
         # Repeated input slots should still produce one concrete continuation
@@ -59,6 +85,9 @@ class PredecessorTests(unittest.TestCase):
 
         class Scores:
             ordered_candidates = MaterialScoring.ordered_candidates
+
+            def prepare(self, entries, dest):
+                pass
 
             def machine_order(self, pid):
                 return 1

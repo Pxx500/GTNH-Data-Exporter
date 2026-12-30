@@ -13,8 +13,14 @@ class DatasetError(ValueError):
     """An invalid artifact, query or snapshot reference."""
 
 
+# Reuse the two encoding policies across the entire capture. Match signatures
+# and fingerprints use escaped ASCII while snapshot records retain UTF-8.
+_record_encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
+signature_json = json.JSONEncoder(separators=(",", ":"), sort_keys=True).encode
+
+
 def _json(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    return _record_encoder.encode(value)
 
 
 def verified_lines(path, declaration):
