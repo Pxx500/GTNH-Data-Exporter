@@ -414,16 +414,30 @@ def chemical_ledger(ledger, chemical_facts):
     return result
 
 
-def witness_ledger(processes, steps, *, start_stock=None, groups=None, yield_mode="guaranteed"):
-    """Compute an ordered stock witness without treating expected yield as stock."""
-    result = _empty(yield_mode)
-    consumed, produced, presence, required, balance = (defaultdict(Fraction) for _ in range(5))
-    result["steps"] = []
+def account_steps(processes, steps, *, groups=None, yield_mode="guaranteed"):
+    """Keep the per-step ledger with its selection when reordering a batch."""
+    accounted = []
     for step in steps:
         pid = step["process_id"]
         ledger = net_ledger(processes, {pid: step["runs"]},
                             selections={pid: step.get("selections", {})}, groups=groups, yield_mode=yield_mode)
-        result["steps"].append({**step, "ledger": ledger})
+        accounted.append({**step, "ledger": ledger})
+    return accounted
+
+
+def witness_ledger(processes, steps, *, start_stock=None, groups=None, yield_mode="guaranteed"):
+    """Compute an ordered stock witness without treating expected yield as stock."""
+    accounted = account_steps(processes, steps, groups=groups, yield_mode=yield_mode)
+    return summarize_witness(accounted, start_stock=start_stock, yield_mode=yield_mode)
+
+
+def summarize_witness(steps, *, start_stock, yield_mode):
+    """Accumulate the already accounted steps in execution order."""
+    result = _empty(yield_mode)
+    consumed, produced, presence, required, balance = (defaultdict(Fraction) for _ in range(5))
+    result["steps"] = steps
+    for step in steps:
+        ledger = step["ledger"]
         result["unsupported"].extend(ledger["unsupported"])
         result["uncertainty"].extend(ledger["uncertainty"])
         if ledger["status"] != "complete":
@@ -453,8 +467,8 @@ def witness_ledger(processes, steps, *, start_stock=None, groups=None, yield_mod
     result.update(consumed=dict(consumed), produced=dict(produced), presence=dict(presence),
                   net={k: v for k, v in balance.items() if v}, required_start_stock=required,
                   final_stock={k: initial.get(k, 0) + balance.get(k, 0) for k in initial.keys() | balance.keys()})
-    integral = all(quantity(step["runs"]).denominator == 1 for step in steps)
-    scale = lcm(*(quantity(step["runs"]).denominator for step in steps)) if steps else 1
+    scale = lcm(*(quantity(step["runs"]).denominator for step in steps))
+    integral = scale == 1
     result.update(integer_batch_scale=scale, requires_integer_batch_scaling=not integral)
     if not integral:
         result["assumptions"].append("Fractional runs describe continuous scaling, not native recipe executions")

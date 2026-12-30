@@ -14,7 +14,7 @@ from collections import deque
 from fractions import Fraction
 from math import lcm
 
-from .balance import net_ledger, quantity, witness_ledger
+from .balance import account_steps, net_ledger, quantity, summarize_witness
 
 
 def nominal_energy(process):
@@ -45,28 +45,29 @@ def _ids(values, name):
     return set(values)
 
 
-def _ordered_steps(records, steps, ledger, feeds, scale, start_stock, yield_mode):
+def _ordered_steps(steps, ledger, feeds, scale, start_stock):
     """Schedule funded whole batches first, with explicit seeds on deadlock."""
     stock = {resource: -amount * scale for resource, amount in ledger["net"].items()
              if resource in feeds and amount < 0}
     for resource, amount in ledger["presence"].items():
-        stock[resource] = stock.get(resource, Fraction()) + amount
+        stock[resource] = stock.get(resource, 0) + amount
     for resource, amount in (start_stock or {}).items():
-        stock[resource] = max(stock.get(resource, Fraction()), quantity(amount))
-    pending = [(step, net_ledger(records, {step["process_id"]: step["runs"]},
-                selections={step["process_id"]: step["selections"]}, yield_mode=yield_mode)) for step in steps]
+        stock[resource] = max(stock.get(resource, 0), quantity(amount))
+    pending = list(steps)
     ordered = []
     while pending:
-        funded = [index for index, (_, accounting) in enumerate(pending)
-                  if all(stock.get(resource, Fraction()) >= amount for resource, amount in accounting["requirements"].items())]
         # A deadlock can require cycle stock. The ledger reports these additions.
-        step, accounting = pending.pop(funded[0] if funded else 0)
+        funded = next((index for index, step in enumerate(pending)
+                       if all(stock.get(resource, 0) >= amount
+                              for resource, amount in step["ledger"]["requirements"].items())), 0)
+        step = pending.pop(funded)
+        accounting = step["ledger"]
         for resource, amount in accounting["requirements"].items():
-            stock[resource] = max(stock.get(resource, Fraction()), amount)
+            stock[resource] = max(stock.get(resource, 0), amount)
         for resource, amount in accounting["consumed"].items():
             stock[resource] -= amount
         for resource, amount in accounting["produced"].items():
-            stock[resource] = stock.get(resource, Fraction()) + amount
+            stock[resource] = stock.get(resource, 0) + amount
         ordered.append(step)
     return ordered
 
@@ -81,6 +82,25 @@ def _canonical_ids(value, ids):
     elif isinstance(value, list):
         for child in value:
             _canonical_ids(child, ids)
+
+
+def _solver_payload(columns, costs, target_id, target_amount, feeds, primary_feed_id, max_solutions, max_solves):
+    """Send only nonzero coefficients, preserving the canonical resource and variant order."""
+    # Presence-only and balanced resources still count toward max_rows. Their
+    # zero inequalities need no storage or solver work.
+    rows = {}
+    for index, column in enumerate(columns):
+        for resource, amount in column["ledger"]["net"].items():
+            if resource != target_id and resource not in feeds:
+                rows.setdefault(resource, []).append((index, str(-amount)))
+
+    def net_row(resource):
+        return [str(column["ledger"]["net"].get(resource, 0)) for column in columns]
+
+    return {"constraints": [rows[key] for key in sorted(rows)],
+            "target": net_row(target_id), "amount": str(target_amount),
+            "costs": [str(v) for v in costs], "max_solutions": max_solutions, "max_solves": max_solves,
+            "primary": net_row(primary_feed_id) if primary_feed_id else None}
 
 
 def solve_network(variants, *, target_id, target_amount=1, allowed_feed_ids,
@@ -176,18 +196,8 @@ def solve_network(variants, *, target_id, target_amount=1, allowed_feed_ids,
         return result
     if not columns:
         return result
-    row_ids = sorted(resources - feeds - {target_id})
-    matrix = [[-column["ledger"]["net"].get(resource, Fraction()) for column in columns] for resource in row_ids]
-    if not matrix:
-        # SymPy's public LP entry point requires a shaped inequality matrix.
-        matrix = [[Fraction()] * len(columns)]
-    target_row = [column["ledger"]["net"].get(target_id, Fraction()) for column in columns]
     costs = [column["energy"] if objective == "nominal_eu" else Fraction(1) for column in columns]
-    payload = {"A": [[str(v) for v in row] for row in matrix], "b": ["0"] * len(matrix),
-               "target": [str(v) for v in target_row], "amount": str(target_amount),
-               "costs": [str(v) for v in costs], "max_solutions": max_solutions, "max_solves": max_solves,
-               "primary": [str(column["ledger"]["net"].get(primary_feed_id, Fraction())) for column in columns]
-                          if primary_feed_id else None}
+    payload = _solver_payload(columns, costs, target_id, target_amount, feeds, primary_feed_id, max_solutions, max_solves)
     remaining = timeout_seconds - (time.monotonic() - started)
     if remaining <= 0:
         result["status"] = "incomplete"
@@ -263,18 +273,18 @@ def solve_network(variants, *, target_id, target_amount=1, allowed_feed_ids,
             protocol_error = True
             continue
         scale = lcm(*(count.denominator for _, count in active))
-        normalized = witness_ledger(records, [{"process_id": column["variant_id"], "runs": count,
-                                               "selections": column["selections"]} for column, count in active],
-                                    yield_mode=yield_mode)
-        steps = [{"process_id": column["variant_id"], "runs": count * scale,
+        steps = [{"process_id": column["variant_id"], "runs": count,
                   "selections": column["selections"]} for column, count in active]
-        steps = _ordered_steps(records, steps, ledger, feeds, scale, start_stock, yield_mode)
-        startup = witness_ledger(records, steps, start_stock=start_stock, yield_mode=yield_mode)
+        normalized = account_steps(records, steps, yield_mode=yield_mode)
+        batches = account_steps(records, [dict(step, runs=step["runs"] * scale) for step in steps],
+                                yield_mode=yield_mode)
+        ordered = _ordered_steps(batches, ledger, feeds, scale, start_stock)
+        startup = summarize_witness(ordered, start_stock=start_stock, yield_mode=yield_mode)
         startup.update(batch_scale=scale, target_amount=target_amount * scale,
                        ordering="funded_batches_first_conservative_deadlock_seeds")
         executions = [{"variant_id": column["variant_id"], "process_id": column["process_id"],
                        "runs": count, "selections": column["selections"],
-                       "ledger": step["ledger"]} for (column, count), step in zip(active, normalized["steps"])]
+                       "ledger": step["ledger"]} for (column, count), step in zip(active, normalized)]
         unknown = [{"process_id": column["process_id"], "variant_id": column["variant_id"],
                     "reason": column["energy_reason"]} for column, _ in active if column["energy"] is None]
         total_eu = None if unknown else sum((column["energy"] * count for column, count in active), Fraction())
@@ -317,18 +327,29 @@ def solve_network(variants, *, target_id, target_amount=1, allowed_feed_ids,
 
 def _solver_main(payload):
     """Run bounded exact LP subproblems in a disposable worker process."""
-    from sympy import Matrix, Rational
+    from sympy import Matrix, Rational, SparseMatrix, zeros
     from sympy.solvers.simplex import InfeasibleLPError, UnboundedLPError, linprog
 
     def emit(message):
         print(json.dumps(message), flush=True)
 
     costs = [Rational(v) for v in payload["costs"]]
-    matrix = [[Rational(v) for v in row] for row in payload["A"]]
-    bounds_rhs = [Rational(v) for v in payload["b"]]
+    rows = [[(index, Rational(value)) for index, value in row] for row in payload["constraints"]]
+    # linprog needs a shaped inequality matrix even for a target-only network
+    height = max(1, len(rows))
+    matrix = SparseMatrix(height, len(costs), {(i, j): v for i, row in enumerate(rows) for j, v in row})
+    bounds_rhs = zeros(height, 1)
     target = [[Rational(v) for v in payload["target"]]]
     amount = [Rational(payload["amount"])]
     primary = [Rational(v) for v in payload["primary"]] if payload["primary"] is not None else None
+
+    # All admitted costs are positive and material balances are homogeneous.
+    # Maximize output per unit cost from the feasible zero vector, then scale
+    # to the requested amount. This avoids an artificial infeasible start
+    # when zero-stock constraints and the target equality compete for a pivot.
+    unit_matrix = matrix.col_join(Matrix([costs]))
+    unit_rhs = bounds_rhs.col_join(Matrix([1]))
+    maximize_target = [-value for value in target[0]]
     queue, queued, solutions = deque([(frozenset(), "cost")]), {(frozenset(), "cost")}, set()
     solves, limits = 0, set()
     while queue and solves < payload["max_solves"] and len(solutions) < payload["max_solutions"]:
@@ -336,14 +357,20 @@ def _solver_main(payload):
         solves += 1
         emit({"type": "progress", "solve": solves})
         objective = primary if mode == "primary" else costs
-        solve_matrix = matrix + [primary] if mode == "primary_unbounded" else matrix
-        solve_rhs = bounds_rhs + [-1] if mode == "primary_unbounded" else bounds_rhs
+        bounds = {i: (0, 0) for i in excluded} or None
         try:
-            optimum, runs = linprog(objective, Matrix(solve_matrix), Matrix(solve_rhs), target, amount,
-                bounds={i: (0, 0) for i in excluded} or None)
+            if mode == "cost":
+                optimum, runs = linprog(maximize_target, unit_matrix, unit_rhs, bounds=bounds)
+            else:
+                solve_matrix, solve_rhs = matrix, bounds_rhs
+                if mode == "primary_unbounded":
+                    solve_matrix = matrix.col_join(Matrix([primary]))
+                    solve_rhs = bounds_rhs.col_join(Matrix([-1]))
+                optimum, runs = linprog(objective, solve_matrix, solve_rhs, target, amount, bounds=bounds)
         except InfeasibleLPError:
-            if mode == "primary_unbounded":
-                limits.add("solver_inconsistent")
+            # Zero always satisfies the unit problem. A primary probe is
+            # only scheduled after a verified witness with this support.
+            limits.add("solver_inconsistent")
             continue
         except UnboundedLPError:
             if mode == "primary":
@@ -356,9 +383,21 @@ def _solver_main(payload):
             continue
         valid = (len(runs) == len(costs) and all(v >= 0 for v in runs)
                  and all(runs[i] == 0 for i in excluded)
-                 and all(sum(a * x for a, x in zip(row, runs)) <= b for row, b in zip(solve_matrix, solve_rhs))
-                 and sum(a * x for a, x in zip(target[0], runs)) == amount[0]
-                 and sum(a * x for a, x in zip(objective, runs)) == optimum)
+                 and all(sum(a * runs[i] for i, a in row) <= 0 for row in rows)
+                 and (mode != "primary_unbounded" or sum(a * x for a, x in zip(primary, runs)) <= -1))
+        if valid and mode == "cost":
+            output = sum(a * x for a, x in zip(target[0], runs))
+            cost = sum(a * x for a, x in zip(costs, runs))
+            valid = output == -optimum and output >= 0 and cost <= 1
+            if valid and output == 0:
+                # A positive target at any finite cost would scale to positive unit output
+                continue
+            if valid:
+                valid = cost == 1
+                runs = [x * amount[0] / output for x in runs]
+        elif valid:
+            valid = (sum(a * x for a, x in zip(target[0], runs)) == amount[0]
+                     and sum(a * x for a, x in zip(objective, runs)) == optimum)
         if not valid:
             limits.add("solver_invalid_candidate")
             emit({"type": "invalid_candidate", "solve": solves})

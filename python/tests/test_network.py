@@ -55,11 +55,25 @@ class NetworkTests(unittest.TestCase):
         records = [variant("a", [slot("water", 1), slot("x", 2)], [("y", 1), ("hydrogen", 1)], 1),
                    variant("b", [slot("y", 1)], [("x", 1)], 1)]
         result = solve_network(records, target_id="hydrogen", allowed_feed_ids={"water"})
-        self.assertIn(result["status"], ("infeasible", "incomplete"))
-        if result["status"] == "incomplete":
-            self.assertIn("solver_invalid_candidate", result["search"]["limit_reasons"])
+        self.assertEqual(result["status"], "infeasible")
+        self.assertTrue(result["search"]["complete"])
+        self.assertEqual(result["rejected_witnesses"], [])
         cofed = solve_network(records, target_id="hydrogen", allowed_feed_ids={"water", "x"})
         self.assertEqual(cofed["solutions"][0]["net_imports"], {"water": 1, "x": 2})
+
+    def test_exact_unit_cost_optimum_scales_to_the_requested_net_output(self):
+        records = [variant("blocked", [slot("absent", 1)], [("target", 10)], 1),
+                   variant("small", [slot("feed", 1)], [("target", 1)], 3),
+                   variant("bulk", [slot("feed", 2)], [("target", 5)], 7)]
+        result = solve_network(records, target_id="target", target_amount=Fraction(2, 3),
+                               allowed_feed_ids={"feed"})
+        self.assertTrue(result["search"]["complete"], result)
+        self.assertEqual(result["rejected_witnesses"], [])
+        cheap, other = result["solutions"]
+        self.assertEqual(cheap["objective_value"], Fraction(14, 15))
+        self.assertEqual(cheap["net_imports"], {"feed": Fraction(4, 15)})
+        self.assertEqual(cheap["ledger"]["net"]["target"], Fraction(2, 3))
+        self.assertEqual(other["objective_value"], 2)
 
     def test_unused_primary_feed_is_rejected_before_returning_other_networks(self):
         records = [variant("unrelated", [slot("x", 1)], [("x", 1), ("hydrogen", 1)], 1),
@@ -112,11 +126,28 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(result["status"], "infeasible", result)
         self.assertTrue(result["search"]["complete"])
 
+    def test_sparse_worker_request_omits_presence_and_zero_net_but_counts_them_for_limits(self):
+        records = [variant("p", [slot("tool", 1, "presence"), slot("loop", 1), slot("x", Fraction(1, 3))],
+                           [("loop", 1), ("target", 2)], 1),
+                   variant("q", [slot("feed", 1)], [("x", 4)], 2)]
+        args = dict(target_id="target", allowed_feed_ids=["feed"], primary_feed_id="feed")
+        with patch("gtnh_data.network.subprocess.Popen") as launch:
+            limited = solve_network(records, max_rows=4, **args)
+            self.assertEqual(limited["search"]["limit_reasons"], ["candidate_row_limit"])
+            launch.assert_not_called()
+            launch.return_value.communicate.return_value = ("", "")
+            result = solve_network(records, max_rows=5, **args)
+            self.assertEqual(result["search"]["rows"], 5)
+            request = json.loads(launch.return_value.communicate.call_args.args[0])
+        self.assertEqual(request["constraints"], [[[0, "1/3"], [1, "-4"]]])
+        self.assertEqual(request["target"], ["2", "0"])
+        self.assertEqual(request["primary"], ["0", "-1"])
+
     def test_worker_rejects_candidate_with_unbalanced_forbidden_input(self):
-        payload = {"A": [["0", "1"]], "b": ["0"], "target": ["1", "1"], "amount": "1",
+        payload = {"constraints": [[[1, "1"]]], "target": ["1", "1"], "amount": "1",
                    "costs": ["1", "2"], "primary": None, "max_solutions": 3, "max_solves": 3}
         output = io.StringIO()
-        with patch("sympy.solvers.simplex.linprog", side_effect=[(1, [1, 0]), (2, [0, 1])]), redirect_stdout(output):
+        with patch("sympy.solvers.simplex.linprog", side_effect=[(-1, [1, 0]), (Fraction(-1, 2), [0, Fraction(1, 2)])]), redirect_stdout(output):
             _solver_main(payload)
         messages = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(sum(row["type"] == "solution" for row in messages), 1)
