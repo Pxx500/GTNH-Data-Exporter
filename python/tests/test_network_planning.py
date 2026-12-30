@@ -16,6 +16,19 @@ class NetworkPlanningTests(unittest.TestCase):
         return Dataset.import_snapshot(snapshot(self.root / 'snapshot',
             resources=[resource(id) for id in ids], processes=records, **collections), self.root / 'index.sqlite')
 
+    def test_producer_ranking_prefers_explicit_recipes_then_feeds_then_closes_coproducts(self):
+        dataset = self.dataset([
+            process('a', [slot(choice('other'))], ['target']),
+            process('b', [slot(choice('feed'))], ['target']),
+            process('z', [slot(choice('part'))], ['target', 'byproduct']),
+            process('from-feed', [slot(choice('feed'))], ['part']),
+            process('from-loop', [slot(choice('byproduct'))], ['part']),
+        ], ['target', 'part', 'feed', 'other', 'byproduct'])
+        result = dataset.discover_network('target', allowed_feed_ids=['feed'],
+                                          preferred_process_ids=['z'], max_variants=3)
+        self.assertEqual([v['process_id'] for v in result['variants']], ['z', 'b', 'from-loop'])
+        self.assertIn('candidate_variant_limit', result['limit_reasons'])
+
     def test_eye_of_harmony_proxies_are_inspectable_but_never_solvable_producers(self):
         records = []
         for id, executable in [('old', True), ('new', None)]:

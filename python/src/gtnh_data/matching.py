@@ -43,17 +43,20 @@ def choice_resources(connection, choice, *, limit=None, candidate_id=None):
         if candidate_id is not None:
             nbt_clause += " AND candidate.id=?"
             values += (candidate_id,)
-        if limit is not None:
-            values += (limit,)
-        # Keep the group lookup before the member join. Otherwise a single ID
-        # probe can scan every metadata variant of the candidate's registry name.
-        return [row[0] for row in connection.execute("""
-            SELECT DISTINCT candidate.id FROM members
+        # Separate wildcard members so the exact branch can use the metadata
+        # column of resource_identity. UNION deduplicates overlapping members
+        # before the global ordering and limit.
+        base = """
+            SELECT candidate.id FROM members
             CROSS JOIN resources member ON member.id=members.resource_id
             JOIN resources candidate ON candidate.kind=member.kind AND candidate.registry_name=member.registry_name
-                AND (member.metadata IS candidate.metadata OR member.metadata=32767)
             WHERE members.group_id=?
-        """ + nbt_clause + " ORDER BY candidate.id" + limit_clause, values)]
+        """ + nbt_clause
+        exact = base + " AND member.metadata IS NOT 32767 AND candidate.metadata IS member.metadata"
+        wildcard = base + " AND member.metadata=32767"
+        query = exact + " UNION " + wildcard + " ORDER BY 1" + limit_clause
+        parameters = values + values + ((limit,) if limit is not None else ())
+        return [row[0] for row in connection.execute(query, parameters)]
     resource_id = choice.get("resource_id")
     if resource_id is None:
         return []

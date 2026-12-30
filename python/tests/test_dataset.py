@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from gtnh_data import Dataset, DatasetError
+from gtnh_data.matching import choice_resources
 from .artifacts import choice, process, resource, slot, snapshot
 
 
@@ -909,6 +910,18 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(dataset.find_processes(input_id="concrete-log")["total"], 1)
         trace = dataset.trace_processes(start_id="concrete-log", target_id="plank")
         self.assertTrue(any(edge["source"] == "resource:concrete-log" and edge["target"] == "process:cut" for edge in trace["edges"]))
+
+    def test_overlapping_wildcard_and_exact_members_share_global_order_and_limit(self):
+        resources = [resource(id, registry_name="test:part", metadata=meta)
+                     for id, meta in (("z", 32767), ("b", 1), ("a", 9), ("c", 1))]
+        groups = [{"id": "parts", "kind": "ore_dict", "name": "part", "members": ["z", "b"], "provenance": {}}]
+        dataset = Dataset.import_snapshot(snapshot(self.root / "capture", resources=resources, groups=groups),
+                                          self.root / "db.sqlite")
+        predicate = choice(None, "ore_dict", group="parts")
+        with dataset._connect() as con:
+            self.assertEqual(choice_resources(con, predicate), ["a", "b", "c", "z"])
+            self.assertEqual(choice_resources(con, predicate, limit=3), ["a", "b", "c"])
+            self.assertEqual(choice_resources(con, predicate, candidate_id="b", limit=1), ["b"])
 
     def test_group_matching_honors_explicit_nbt_sensitivity(self):
         for mode in ("ore_dict", "unified"):
