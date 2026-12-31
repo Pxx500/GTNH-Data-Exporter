@@ -476,7 +476,7 @@ class Dataset:
                      min_tier=None, max_tier=None, unknown_tier_policy='exclude',
                      max_solutions=8, max_solves=24, max_columns=128, max_rows=512,
                      timeout_seconds=10, start_stock=None, preferred_process_ids=None):
-        from .network_planning import solve_discovery
+        from .network_planning import plan
         if primary_feed_id is not None or start_stock is not None:
             with self._connect() as connection:
                 if primary_feed_id is not None:
@@ -485,11 +485,11 @@ class Dataset:
                     if not isinstance(start_stock, dict):
                         raise DatasetError('start_stock must map resource IDs to quantities')
                     self._resource_ids(connection, list(start_stock), 'start_stock')
-        discovery = self.discover_network(target_id, allowed_feed_ids=allowed_feed_ids, selections=selections,
-            scope=scope, max_depth=max_depth, max_processes=max_processes, max_variants=max_variants,
-            max_resources=max_resources, min_tier=min_tier, max_tier=max_tier,
-            unknown_tier_policy=unknown_tier_policy, preferred_process_ids=preferred_process_ids)
-        return solve_discovery(discovery, target_amount=target_amount, primary_feed_id=primary_feed_id,
+        discovery = dict(allowed_feed_ids=allowed_feed_ids, selections=selections, scope=scope,
+            max_depth=max_depth, max_processes=max_processes, max_variants=max_variants, max_resources=max_resources,
+            min_tier=min_tier, max_tier=max_tier, unknown_tier_policy=unknown_tier_policy,
+            preferred_process_ids=preferred_process_ids)
+        return plan(self, target_id, discovery, target_amount=target_amount, primary_feed_id=primary_feed_id,
             objective=objective, yield_mode=yield_mode, max_solutions=max_solutions, max_solves=max_solves,
             max_columns=max_columns, max_rows=max_rows, timeout_seconds=timeout_seconds, start_stock=start_stock)
 

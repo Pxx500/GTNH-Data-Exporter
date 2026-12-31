@@ -6,12 +6,15 @@ needs rational-number conversion for the public query result.
 
 from .artifacts import DatasetError
 from .balance import ledger_json, net_ledger, quantity
-from .network import nominal_energy, positive_target, solve_network
+from .network import NetSupply, nominal_energy, positive_target, solve_network
+from .network_discovery import discover
 
 
-def solve_discovery(discovery, **options):
+def plan(dataset, target_id, discovery_options, *, objective, yield_mode, **options):
+    """Guide the bounded search with the same assumptions used to verify it."""
     try:
-        result = solve_network(discovery['variants'], target_id=discovery['target_id'],
+        discovery = discover(dataset, target_id, supply=NetSupply(objective, yield_mode), **discovery_options)
+        result = solve_network(discovery['variants'], target_id=target_id, objective=objective, yield_mode=yield_mode,
                                allowed_feed_ids=discovery['allowed_feed_ids'], **options)
     except (ValueError, TypeError) as exc:
         raise DatasetError(str(exc)) from exc

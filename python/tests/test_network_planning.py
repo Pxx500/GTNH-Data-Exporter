@@ -29,6 +29,37 @@ class NetworkPlanningTests(unittest.TestCase):
         self.assertEqual([v['process_id'] for v in result['variants']], ['z', 'b', 'from-loop'])
         self.assertIn('candidate_variant_limit', result['limit_reasons'])
 
+    def test_net_gain_closes_a_deficit_but_still_requires_start_stock(self):
+        grow = process('grow', [slot(choice('seed'))], ['seed'])
+        grow['outputs'][0]['amount'] = 2
+        dataset = self.dataset([
+            process('finish', [slot(choice('seed'))], ['target']),
+            process('a', [slot(choice('rock'))], ['seed']),
+            process('b', [slot(choice('dust'))], ['seed']),
+            process('blocked', [slot(choice('seed'))], ['seed', 'waste']),
+            grow,
+        ], ['target', 'seed', 'rock', 'dust', 'waste'])
+        options = dict(allowed_feed_ids=[], max_variants=3)
+        raw = dataset.discover_network('target', **options)
+        self.assertEqual([v['process_id'] for v in raw['variants']], ['finish', 'a', 'blocked'])
+        result = dataset.plan_network('target', **options, scope={'excluded_resource_ids': ['waste']},
+                                      start_stock={}, timeout_seconds=30)
+        discovery = result['discovery']
+        self.assertEqual([v['process_id'] for v in discovery['variants']], ['finish', 'a', 'grow'])
+        self.assertEqual(discovery['exclusions']['counts'], {'output_resource_scope': 1})
+        self.assertIn('candidate_variant_limit', discovery['limit_reasons'])
+        solution = result['solutions'][0]
+        self.assertTrue(solution['witness_verified'])
+        self.assertEqual(solution['net_imports'], {})
+        self.assertFalse(solution['startup']['feasible'])
+        self.assertEqual(solution['startup']['required_start_stock'], {'seed': {'numerator': 1, 'denominator': 1}})
+        seeded = dataset.plan_network('target', **options, scope={'excluded_resource_ids': ['waste']},
+                                      start_stock={'seed': 1}, timeout_seconds=30)['solutions'][0]['startup']
+        self.assertTrue(seeded['feasible'])
+        self.assertEqual([step['process_id'] for step in seeded['steps']], ['grow', 'finish'])
+        with self.assertRaisesRegex(DatasetError, 'yield_mode'):
+            dataset.plan_network('target', **options, yield_mode='invalid')
+
     def test_feed_neighborhood_connects_a_chain_before_unrelated_producers(self):
         records = [process('a', [slot(choice('waste'))], ['target']),
                    process('b', [slot(choice('target'))], ['part']),

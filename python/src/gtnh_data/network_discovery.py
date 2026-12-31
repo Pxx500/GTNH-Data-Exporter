@@ -11,6 +11,7 @@ from .matching import accounting_key, choice_resources, consumes, match_key
 
 _HINT_PROCESS_LIMIT = 512
 _HINT_FANOUT = 48
+_MAX_CONNECTIONS_PER_RESOURCE = 256
 
 
 def _feed_neighborhood(connection, feeds, excluded_ids):
@@ -60,13 +61,21 @@ _Candidate = namedtuple('_Candidate', 'pid best consumed outputs slots worst')
 class _ProducerOrder:
     """Rank cheap connections before spending the budget on alternative routes."""
 
-    def __init__(self, target, feeds, preferred, distances):
+    def __init__(self, target, feeds, preferred, distances, supply):
         self.target, self.feeds, self.preferred = target, feeds, set(preferred)
         self.distances = distances
+        self.supply = supply
+        self.connections = {}
+        self.scanned_at = {}
+        self.unaccounted = []
+        if supply is not None:
+            supply.available.update(feeds)
         self.coproducts = set()
         self.produced = set()
 
-    def record(self, rid, positive_outputs):
+    def record(self, rid, positive_outputs, variant):
+        if self.supply is not None:
+            self.unaccounted.append(variant)
         self.produced.add(rid)
         self.coproducts.update(output for output in positive_outputs if output != rid)
 
@@ -89,15 +98,54 @@ class _ProducerOrder:
                    (SELECT json_group_array(json_array(slot, resource_id)) FROM inputs
                     WHERE process_id=records.id AND role='consume')
             FROM records WHERE collection='processes'
-            AND id IN (SELECT process_id FROM outputs WHERE resource_id=?)""", (rid,))
+            AND id IN (SELECT process_id FROM outputs WHERE resource_id=?) ORDER BY id""", (rid,))
+        hints = self.connections[rid] = []
+        track = self.supply is not None and rid not in self.supply.available
         for pid, outputs, slots, inputs in rows:
             ranks = {}
-            for slot, resource in json.loads(inputs):
+            inputs = json.loads(inputs)
+            for slot, resource in inputs:
                 rank = self._rank(resource)
                 if slot not in ranks or rank < ranks[slot]:
                     ranks[slot] = rank
+            # Reuse the indexed literal inputs. Ambiguous choices still go
+            # through the ordinary producer order and concrete matching.
+            if track and 0 < len(ranks) == len(inputs) <= 3 and len(hints) < _MAX_CONNECTIONS_PER_RESOURCE:
+                # A self-input may regenerate the resource. Check the gain
+                # only after resolving the actual quantities and choices.
+                needs = [resource for _, resource in inputs]
+                if None not in needs:
+                    hints.append((pid,) if needs.count(rid) == len(needs) else (pid, *needs))
             yield _Candidate(pid, min(ranks.values(), default=0), len(ranks), outputs, slots,
                              max(ranks.values(), default=0))
+
+    def promotion(self, alternatives, checked):
+        if self.supply is None:
+            return None
+        # Skip accounting entirely when the budget only covers the
+        # first producer of each required input.
+        for variant in self.unaccounted:
+            self.supply.observe(variant)
+        self.unaccounted.clear()
+        self.supply.advance()
+        available = self.supply.available
+        if self.target in available:
+            self.supply = None
+            self.connections.clear()
+            return None
+        for rid in alternatives:
+            # Supply only grows and checked producers never become eligible
+            # again. Rescan a missed connection only after a new credit.
+            if rid in available or self.scanned_at.get(rid) == len(available):
+                continue
+            hints = self.connections[rid]
+            for i, hint in enumerate(hints):
+                pid = hint[0]
+                if pid not in checked and all(r in available for r in hint[1:]):
+                    hints.pop(i)
+                    return rid, pid
+            self.scanned_at[rid] = len(available)
+        return None
 
     def producers(self, connection, rid):
         # Keep IDs between turns instead of retaining a sorted cursor of blobs
@@ -150,10 +198,15 @@ class _Frontier:
         self.producers = {}
         self.children = {}
 
-    def candidates(self, connection):
+    def candidates(self, connection, checked):
         while self.required or self.alternatives or self.tools:
             if not self.required:
                 if self.alternatives:
+                    promotion = self.order.promotion(self.alternatives, checked)
+                    if promotion is not None:
+                        # Keep the ordinary queue intact until admission.
+                        yield promotion
+                        continue
                     self.required.append(self.alternatives.popleft())
                 else:
                     rid = next(iter(self.tools))
@@ -171,14 +224,16 @@ class _Frontier:
             if pid is None:
                 self.required.popleft()
                 del self.producers[rid]
+                self.order.connections.pop(rid, None)
                 continue
             # Rejected declarations don't spend this resource's turn
             yield rid, pid
 
-    def accept(self, process, selected, positive_outputs):
-        rid = self.required[0]
-        self.order.record(rid, positive_outputs)
-        if rid != self.order.target or process['id'] not in self.order.preferred:
+    def accept(self, rid, process, selected):
+        if not self.required:
+            self.alternatives.remove(rid)
+            self.alternatives.append(rid)
+        elif rid != self.order.target or process['id'] not in self.order.preferred:
             self.alternatives.append(self.required.popleft())
         edges = self.children.setdefault(rid, {})
         for slot, choice in zip(process['inputs'], selected):
@@ -265,7 +320,7 @@ def _variant(process, selected, counts):
 
 
 def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_depth, max_processes,
-             max_variants, max_resources, min_tier, max_tier, unknown_tier_policy, preferred_process_ids):
+             max_variants, max_resources, min_tier, max_tier, unknown_tier_policy, preferred_process_ids, supply=None):
     for key, value, maximum in (('max_depth', max_depth, 20), ('max_processes', max_processes, 1000),
                                 ('max_variants', max_variants, 512), ('max_resources', max_resources, 2000)):
         if type(value) is not int or not 1 <= value <= maximum:
@@ -303,9 +358,9 @@ def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_dep
         included = {target_id} | feeds
         deferred = deque()
         distances = _feed_neighborhood(connection, feeds, excluded_ids) if max_variants > 1 else {}
-        order = _ProducerOrder(target_id, feeds, preferred, distances)
+        order = _ProducerOrder(target_id, feeds, preferred, distances, supply)
         frontier = _Frontier(order, max_depth)
-        for rid, pid in frontier.candidates(connection):
+        for rid, pid in frontier.candidates(connection, checked):
             if pid in checked:
                 continue
             examined += 1
@@ -363,9 +418,14 @@ def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_dep
             included.update(candidate_resources)
             variants.append(_variant(p, selected, variant_counts))
             records[pid] = p
-            frontier.accept(p, selected, positive_outputs)
+            order.record(rid, positive_outputs, variants[-1])
+            frontier.accept(rid, p, selected)
         if max_depth in frontier.depth.values():
             reasons.add('candidate_depth')
+        # Don't retain producer queues or accounting hints while loading
+        # the full resource and ingredient group records.
+        depths = frontier.depth
+        del frontier, order, supply
         while deferred and len(variants) < max_variants and not reasons & {'candidate_process_limit', 'candidate_work_limit', 'candidate_resource_limit'}:
             p, combinations = deferred.popleft()
             selected = next(combinations, None)
@@ -377,7 +437,7 @@ def discover(dataset, target_id, *, allowed_feed_ids, selections, scope, max_dep
                 break
             included.update(candidate_resources)
             for c in selected:
-                if c['resource_id'] not in frontier.depth and c['resource_id'] not in feeds:
+                if c['resource_id'] not in depths and c['resource_id'] not in feeds:
                     reasons.add('candidate_alternative_closure')
             variants.append(_variant(p, selected, variant_counts))
             deferred.append((p, combinations))

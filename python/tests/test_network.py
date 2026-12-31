@@ -7,7 +7,7 @@ from functools import partial
 from unittest.mock import patch
 from fractions import Fraction
 
-from gtnh_data.network import nominal_energy, solve_network as solve
+from gtnh_data.network import NetSupply, nominal_energy, solve_network as solve
 from gtnh_data.network_solver import _certified_output, _solver_main, _unit_optimum
 from .test_balance import recipe, slot
 
@@ -20,6 +20,39 @@ def variant(id, inputs, outputs, eu, duration=1):
     record = recipe(id, inputs, [(resource, amount, Fraction(1)) for resource, amount in outputs])
     record.update(eu_per_tick=eu, duration_ticks=duration, amperage=4)
     return {"variant_id": id, "process_id": id, "process": record, "selections": {}}
+
+
+class NetSupplyTests(unittest.TestCase):
+    def test_reverse_conversions_credit_only_the_surplus(self):
+        for returned, available in [(1, set()), (2, {"gas", "slag"}), (3, {"empty", "filled", "gas", "slag"})]:
+            with self.subTest(returned=returned):
+                supply = NetSupply("recipe_runs", "guaranteed")
+                supply.observe(variant("fill", [slot("empty", 2)], [("filled", 3), ("slag", 1)], None))
+                supply.observe(variant("drain", [slot("filled", 3)], [("empty", returned), ("gas", 2)], None))
+                supply.advance()
+                self.assertEqual(supply.available, available)
+
+    def test_second_debit_must_be_covered_before_propagating_a_conversion(self):
+        supply = NetSupply("recipe_runs", "guaranteed")
+        supply.observe(variant("fill", [slot("empty", 1), slot("water", 1)], [("filled", 1)], 4))
+        supply.observe(variant("drain", [slot("filled", 1)], [("empty", 1), ("gas", 1)], 4))
+        supply.available.add("empty")
+        supply.advance()
+        self.assertEqual(supply.available, {"empty"})
+        supply.available.add("water")
+        supply.advance()
+        self.assertEqual(supply.available, {"empty", "water", "filled", "gas"})
+
+    def test_hint_respects_yield_mode_and_unknown_energy(self):
+        producer = variant("grow", [slot("seed", 1)], [("seed", 3)], None)
+        producer["process"]["outputs"][0]["chance"] = {"numerator": 1, "denominator": 2}
+        for objective, mode, ready in [("recipe_runs", "guaranteed", False),
+                                       ("nominal_eu", "expected", False), ("recipe_runs", "expected", True)]:
+            with self.subTest(objective=objective, mode=mode):
+                supply = NetSupply(objective, mode)
+                supply.observe(producer)
+                supply.advance()
+                self.assertEqual("seed" in supply.available, ready)
 
 
 class NetworkTests(unittest.TestCase):

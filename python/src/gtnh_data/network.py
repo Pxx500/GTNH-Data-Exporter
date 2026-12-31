@@ -53,17 +53,24 @@ def _ordered_steps(steps, ledger, feeds, scale, start_stock):
         stock[resource] = stock.get(resource, 0) + amount
     for resource, amount in (start_stock or {}).items():
         stock[resource] = max(stock.get(resource, 0), quantity(amount))
-    pending = list(steps)
+    # A funded batch with no net debit cannot take stock away from any
+    # later batch. Run it before a consumer spends its seed.
+    pending = sorted(enumerate(steps), key=lambda item: any(
+        amount < 0 for amount in item[1]["ledger"]["net"].values()))
     ordered = []
     while pending:
-        # A deadlock can require cycle stock. The ledger reports these additions.
-        funded = next((index for index, step in enumerate(pending)
+        funded = next((index for index, (_, step) in enumerate(pending)
                        if all(stock.get(resource, 0) >= amount
-                              for resource, amount in step["ledger"]["requirements"].items())), 0)
-        step = pending.pop(funded)
+                              for resource, amount in step["ledger"]["requirements"].items())), None)
+        if funded is None:
+            # Seed the original first blocked batch, then check whether
+            # that same stock can also start a regenerative producer.
+            _, blocked = min(pending)
+            for resource, amount in blocked["ledger"]["requirements"].items():
+                stock[resource] = max(stock.get(resource, 0), amount)
+            continue
+        _, step = pending.pop(funded)
         accounting = step["ledger"]
-        for resource, amount in accounting["requirements"].items():
-            stock[resource] = max(stock.get(resource, 0), amount)
         for resource, amount in accounting["consumed"].items():
             stock[resource] -= amount
         for resource, amount in accounting["produced"].items():
@@ -82,6 +89,67 @@ def _canonical_ids(value, ids):
     elif isinstance(value, list):
         for child in value:
             _canonical_ids(child, ids)
+
+
+def _unit_ledger(variant, yield_mode):
+    vid = variant["variant_id"]
+    record = dict(variant["process"], id=vid)
+    ledger = net_ledger({vid: record}, {vid: 1}, selections={vid: variant["selections"]}, yield_mode=yield_mode)
+    return record, ledger
+
+
+class NetSupply:
+    """Incremental hints about net supply for the next discovery turn.
+
+    Use the solver's concrete, single-run balances. A feed or a positive
+    net source can cover a debit. Short regeneration loops can also close
+    a debit. These hints never certify startup, feasibility or exclusions.
+    """
+
+    def __init__(self, objective, yield_mode):
+        self.objective = objective
+        self.yield_mode = yield_mode
+        self.available = set()
+        self.pending = []
+        self.conversions = defaultdict(list)
+
+    def observe(self, variant):
+        if self.objective == "nominal_eu" and nominal_energy(variant["process"])[0] is None:
+            return
+        _, ledger = _unit_ledger(variant, self.yield_mode)
+        if ledger["status"] != "complete":
+            return
+        net = ledger["net"]
+        needs = {rid for rid, amount in net.items() if amount < 0}
+        outputs = {rid for rid, amount in net.items() if amount > 0}
+        if not outputs:
+            return
+        self.pending.append((needs, outputs))
+        if len(needs) != 1:
+            return
+        source, = needs
+        for product in outputs:
+            # A -> B and B -> A. At equal exchange only coproducts are
+            # available. A strict gain also supplies both cycle resources.
+            for other in self.conversions.get((product, source), ()):
+                gain = net[product] * other[source] - net[source] * other[product]
+                if gain >= 0:
+                    self.available.update(outputs - {product})
+                    self.available.update(r for r in other if r != source and other[r] > 0)
+                    if gain > 0:
+                        self.available.update((source, product))
+            self.conversions[source, product].append(net)
+
+    def advance(self):
+        # One pass per alternative turn keeps the work bounded. Earlier
+        # rules can use newly available resources on the following turn.
+        pending = []
+        for needs, outputs in self.pending:
+            if needs <= self.available:
+                self.available.update(outputs)
+            else:
+                pending.append((needs, outputs))
+        self.pending = pending
 
 
 def _supported_columns(columns, feeds):
@@ -208,9 +276,7 @@ def solve_network(variants, *, target_id, target_amount=1, allowed_feed_ids,
         process = variant.get("process")
         if not isinstance(process, dict) or not isinstance(variant.get("selections"), dict):
             raise ValueError("Variants need a process accounting view and selections")
-        record = dict(process, id=vid)
-        selections = {vid: variant["selections"]}
-        ledger = net_ledger({vid: record}, {vid: 1}, selections=selections, yield_mode=yield_mode)
+        record, ledger = _unit_ledger(variant, yield_mode)
         if ledger["status"] != "complete":
             result["exclusions"].append({"variant_id": vid, "process_id": pid, "kind": "unsupported_accounting",
                                          "reasons": ledger["unsupported"]})
