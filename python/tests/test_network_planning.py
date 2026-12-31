@@ -154,6 +154,33 @@ class NetworkPlanningTests(unittest.TestCase):
             self.assertEqual(result['processes']['main'], records[0])
             self.assertEqual(result['coverage_complete'], requested is not None)
 
+    def test_crop_breeder_display_is_not_a_fixed_seed_or_fertilizer_transaction(self):
+        model = 'com.gtnewhorizon.cropsnh.farming.mutation.CropMutation'
+        record = process('breed', [slot(choice('carrot')), slot(choice('cane')),
+            slot(choice('fertilizer', amount=6984))], ['pumpkin'], family='gregtech:cropsnh.recipes.cropBreeder',
+            conditions={'enabled': True, 'fake': False, 'native_metadata': {'mutation': {'type': model}}})
+        record['provenance'].update(owner='GTRecipe', map='cropsnh.recipes.cropBreeder')
+        other = process('other', [slot(choice('carrot'))], ['ordinary'], conditions=record['conditions'])
+        other['provenance'].update(owner='GTRecipe', map='other')
+        feeds = ['carrot', 'cane', 'fertilizer']
+        dataset = self.dataset([record, other], [*feeds, 'pumpkin', 'ordinary'])
+        for mode in ('guaranteed', 'expected'):
+            with self.subTest(mode=mode):
+                result = dataset.plan_network('pumpkin', allowed_feed_ids=feeds, yield_mode=mode)
+                self.assertEqual(len(result['solutions']), 0)
+                self.assertFalse(result['coverage_complete'])
+                self.assertIn('Crop Breeder', result['discovery']['exclusions']['examples'][0]['detail'])
+        inspected = dataset.get_process('breed')
+        self.assertEqual(inspected['item'], record)
+        self.assertEqual(inspected['projection_issue']['native_model'], model)
+        self.assertIn('machine tier', inspected['projection_issue']['reason'])
+        self.assertFalse(inspected['projection_issue']['voltage_unresolved'])
+        self.assertNotIn('projection_issue', dataset.get_process('other'))
+        evidence = dataset.inspect_acquisition('pumpkin')['item']['acquisition']
+        self.assertEqual(evidence['unresolved_process_ids'], ['breed'])
+        self.assertEqual(evidence['eligible_producer_count'], 0)
+        self.assertEqual([x['family'] for x in dataset.analyze_statistics()['distributions']], ['assembler'])
+
     def test_eye_of_harmony_proxies_are_inspectable_but_never_solvable_producers(self):
         records = []
         for id, executable in [('old', True), ('new', None)]:

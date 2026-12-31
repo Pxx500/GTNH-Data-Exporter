@@ -7,7 +7,7 @@ from fractions import Fraction
 from math import gcd, lcm
 from statistics import quantiles
 
-from .balance import quantity
+from .balance import native_projection_issue, quantity
 from .network import nominal_energy
 
 
@@ -31,6 +31,7 @@ def _gates(record):
     conditions = record.get("conditions", {})
     return {"disabled": record.get("executable") is False or conditions.get("enabled") is False,
             "fake": conditions.get("fake") is True,
+            "unsupported_projection": native_projection_issue(record) is not None,
             "unknown_executability": record.get("executable") is not True and record.get("executable") is not False,
             "dynamic_inputs": conditions.get("dynamic_inputs") == "unresolved",
             "dynamic_output": conditions.get("dynamic_output") == "unresolved"}

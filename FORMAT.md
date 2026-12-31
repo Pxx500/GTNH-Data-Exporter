@@ -324,6 +324,19 @@ Accounting and discovery also reject the exact typed Eye of Harmony projection
 in supported older snapshots. Raw inspection remains available. Neither the
 display outputs nor the base declaration alone certify an executable network.
 
+CropsNH's Crop Breeder map contains NEI examples. The native loader
+uses placeholder seed stats and sizes fertilizer for maximum stats.
+The machine derives the output seed's NBT and fertilizer use from the
+parents, checks catalyst consumption through the mutation and rolls for
+success based on machine tier after consuming inputs. For GT map
+`cropsnh.recipes.cropBreeder` with typed metadata
+`com.gtnewhorizon.cropsnh.farming.mutation.CropMutation`, the exporter keeps
+the native flags and nominal voltage, sets `executable` to null and marks
+dynamic inputs and output unresolved. Accounting checks the map and native
+type independently of the captured flags. Both yield modes exclude these
+examples. Acquisition evidence and cost comparisons also exclude unsupported
+machine projections from interpreted producers and execution costs.
+
 Space Mining exposes weighted output-pool templates rather than a supported
 per-operation quantity model. The checked GT `.221` controller selects outputs
 repeatedly, with runtime plasma, parallelism and filtering effects. Captured

@@ -683,6 +683,12 @@ include all runtime yield conditions. Accounting and discovery reject the exact
 typed projection in older supported snapshots too. Inspect its raw process for
 research, but do not present it as a solvable production step.
 
+CropsNH Crop Breeder entries illustrate mutations. Do not treat their
+fertilizer amount, seed NBT, catalyst use or displayed output chance as
+fixed. In CropsNH 2.0.143 an LV breeder has a 40% success chance even when
+the example shows a certain output. Use `get_process` to inspect the
+declaration. Both guaranteed and expected accounting exclude this model.
+
 Space Mining is another custom model. Its captured amounts and weights are
 output-pool declarations. They are not a supported per-operation yield model.
 Accounting and accounting discovery reject the exact typed native declaration

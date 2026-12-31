@@ -14,6 +14,25 @@ import org.junit.Test;
 
 public class NativeCaptureTest {
     @Test
+    public void cropBreederKeepsNativeFlagsButCannotPromiseFixedSeedOrFluidQuantities() {
+        JsonObject metadata = Jsons.object("mutation", Jsons.object("type",
+            "com.gtnewhorizon.cropsnh.farming.mutation.CropMutation"));
+        JsonObject conditions = Jsons.object("enabled", true, "fake", false, "native_metadata", metadata);
+        assertEquals(Boolean.TRUE, NativeCapture.classifyGregTechRecipe("other", conditions, false));
+        assertFalse(conditions.has("dynamic_inputs"));
+        assertNull(NativeCapture.classifyGregTechRecipe("cropsnh.recipes.cropBreeder", conditions, false));
+        assertEquals("unresolved", conditions.get("dynamic_inputs").getAsString());
+        assertEquals("unresolved", conditions.get("dynamic_output").getAsString());
+        assertFalse(conditions.get("fake").getAsBoolean());
+        assertFalse(conditions.has("recipe_voltage_tier_status"));
+
+        JsonObject unrelated = Jsons.object("enabled", true, "fake", false, "native_metadata", new JsonObject());
+        assertEquals(Boolean.TRUE, NativeCapture.classifyGregTechRecipe("cropsnh.recipes.cropBreeder", unrelated, false));
+        assertNull(NativeCapture.classifyGregTechRecipe("gt.recipe.eyeofharmony", unrelated, true));
+        assertEquals("unresolved", unrelated.get("recipe_voltage_tier_status").getAsString());
+    }
+
+    @Test
     public void oreDictionaryInputKeepsGroupAndLiteralAlternativesWithIndependentPredicates() throws Exception {
         ItemStack base = new ItemStack(new Item(), 2, 0);
         ItemStack external = new ItemStack(new Item(), 7, 4);

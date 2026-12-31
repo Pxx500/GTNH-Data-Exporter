@@ -2,6 +2,7 @@
 
 import json
 
+from .balance import native_projection_issue
 from .matching import choice_resources as resolve_choice, consumes
 
 
@@ -81,7 +82,7 @@ def acquisition_rank(analysis):
 def _known_process_state(process):
     conditions = process.get('conditions', {})
     return (process.get('executable') is True and conditions.get('fake') is not True
-            and conditions.get('enabled') is not False
+            and conditions.get('enabled') is not False and native_projection_issue(process) is None
             and all(conditions.get(k) != 'unresolved' for k in ('dynamic_inputs', 'dynamic_output')))
 
 

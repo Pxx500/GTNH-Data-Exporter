@@ -6,6 +6,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.common.ModContainer;
 import gregtech.api.enums.Materials;
@@ -329,7 +330,7 @@ final class NativeCapture {
                 JsonArray superclasses = new JsonArray();
                 List<Class<?>> pending = new ArrayList<>();
                 for (Class<?> current = type; current != null; current = current.getSuperclass()) {
-                    if (current != type) superclasses.add(new com.google.gson.JsonPrimitive(current.getName()));
+                    if (current != type) superclasses.add(new JsonPrimitive(current.getName()));
                     Collections.addAll(pending, current.getInterfaces());
                 }
                 Set<Class<?>> interfaces = new HashSet<>();
@@ -342,7 +343,7 @@ final class NativeCapture {
                     }
                 }
                 JsonArray interfaceNames = new JsonArray();
-                for (String name : names) interfaceNames.add(new com.google.gson.JsonPrimitive(name));
+                for (String name : names) interfaceNames.add(new JsonPrimitive(name));
                 result.add("superclasses", superclasses);
                 result.add("interfaces", interfaceNames);
                 result.addProperty("status", "captured");
@@ -373,7 +374,7 @@ final class NativeCapture {
             Set<String> seen = new HashSet<>();
             for (ItemStack stack : OreDictionary.getOres(name)) {
                 String resource = item(stack);
-                if (resource != null && seen.add(resource)) members.add(new com.google.gson.JsonPrimitive(resource));
+                if (resource != null && seen.add(resource)) members.add(new JsonPrimitive(resource));
             }
             String id = oreGroups.get(name);
             writer.append("groups", object("id", id, "kind", "ore_dict", "name", name, "members", members,
@@ -466,20 +467,15 @@ final class NativeCapture {
                     "fake", recipe.mFakeRecipe, "requires_empty_outputs", recipe.mNeedsEmptyOutput,
                     "special_items", nativeValue(recipe.mSpecialItems), "native_description", recipe.getNeiDesc(),
                     "machine_behavior", "native_machine_conditions_not_fully_interpreted");
-                boolean customMachineProjection = recipe.mSpecialItems instanceof EyeOfHarmonyRecipe
+                boolean eyeOfHarmony = recipe.mSpecialItems instanceof EyeOfHarmonyRecipe
                     && map == TecTechRecipeMaps.eyeOfHarmonyRecipes;
-                if (customMachineProjection) {
-                    conditions.addProperty("dynamic_inputs", "unresolved");
-                    conditions.addProperty("dynamic_output", "unresolved");
-                    conditions.addProperty("recipe_voltage_tier_status", "unresolved");
-                    conditions.addProperty("recipe_voltage_tier_reason", "custom_machine_projection");
-                }
+                Boolean executable = classifyGregTechRecipe(map.unlocalizedName, conditions, eyeOfHarmony);
                 JsonObject provenance = object("owner", "GTRecipe", "map", map.unlocalizedName,
                     "map_class", map.getClass().getName(), "recipe_class", recipe.getClass().getName(), "index", count);
                 if (captureRecipeCallsites) provenance.add("native_registration_callsites", recipeCallsites(recipe));
                 emitProcess("gregtech:" + map.unlocalizedName, StatCollector.translateToLocal(map.unlocalizedName),
                     inputs, outputs, recipe.mDuration, recipe.mEUt, map.getAmperage(),
-                    customMachineProjection ? null : recipe.mEnabled && !recipe.mFakeRecipe, conditions, provenance);
+                    executable, conditions, provenance);
                 count++;
             }
             coverage("gregtech.map:" + map.unlocalizedName, "partial", count,
@@ -495,6 +491,31 @@ final class NativeCapture {
                 "limits", object("traces_per_recipe", CALLSITE_TRACE_LIMIT, "frames_per_trace", CALLSITE_FRAME_LIMIT,
                     "frame_utf16_units", CALLSITE_FRAME_UTF16_LIMIT, "recipe_raw_utf8_bytes", CALLSITE_RECIPE_BYTE_LIMIT,
                     "total_raw_utf8_bytes", CALLSITE_TOTAL_BYTE_LIMIT, "issue_details_per_recipe", CALLSITE_ISSUE_LIMIT)));
+    }
+
+    static Boolean classifyGregTechRecipe(String mapName, JsonObject conditions, boolean eyeOfHarmony) {
+        // CropBreederFakeRecipeLoader leaves mFakeRecipe unset on NEI examples with placeholder seed stats
+        boolean breeder = false;
+        if ("cropsnh.recipes.cropBreeder".equals(mapName)) {
+            JsonElement mutation = new JsonPrimitive("com.gtnewhorizon.cropsnh.farming.mutation.CropMutation");
+            for (Map.Entry<String, JsonElement> entry : conditions.getAsJsonObject("native_metadata").entrySet()) {
+                JsonElement value = entry.getValue();
+                if (value.isJsonObject() && mutation.equals(value.getAsJsonObject().get("type"))) {
+                    breeder = true;
+                    break;
+                }
+            }
+        }
+        if (eyeOfHarmony) {
+            conditions.addProperty("recipe_voltage_tier_status", "unresolved");
+            conditions.addProperty("recipe_voltage_tier_reason", "custom_machine_projection");
+        }
+        if (eyeOfHarmony || breeder) {
+            conditions.addProperty("dynamic_inputs", "unresolved");
+            conditions.addProperty("dynamic_output", "unresolved");
+            return null;
+        }
+        return conditions.get("enabled").getAsBoolean() && !conditions.get("fake").getAsBoolean();
     }
 
     private JsonObject recipeCallsites(GTRecipe recipe) {
@@ -564,7 +585,7 @@ final class NativeCapture {
                         "native_trace_index", ti, "native_frame_index", fi, "omitted_frame_count", omitted));
                     break;
                 }
-                encodedFrames.add(new com.google.gson.JsonPrimitive(text));
+                encodedFrames.add(new JsonPrimitive(text));
                 retainedBytes += bytes;
                 callsiteBytes += bytes;
                 callsiteFrames++;
@@ -681,7 +702,7 @@ final class NativeCapture {
         Set<String> seen = new HashSet<>();
         seen.add(item(original));
         for (ItemStack alias : aliases) if (alias != null) seen.add(item(alias));
-        for (String id : seen) members.add(new com.google.gson.JsonPrimitive(id));
+        for (String id : seen) members.add(new JsonPrimitive(id));
         String id = "unified:" + key;
         unifiedGroups.put(key, id);
         writer.append("groups", object("id", id, "kind", "unified", "name", key, "members", members,

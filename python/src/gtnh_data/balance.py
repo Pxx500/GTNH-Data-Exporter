@@ -90,6 +90,12 @@ def _empty(yield_mode):
                                  "Certain outputs and maximum possible input consumption"]}
 
 
+_GT_METADATA_MODELS = {
+    "gt.recipe.spaceMining": "gtnhintergalactic.recipe.SpaceMiningData",
+    "cropsnh.recipes.cropBreeder": "com.gtnewhorizon.cropsnh.farming.mutation.CropMutation",
+}
+
+
 def _native_projection_model(process):
     """Identify exact captured native models independently of accounting policy."""
     conditions = process.get("conditions", {})
@@ -100,10 +106,13 @@ def _native_projection_model(process):
             and isinstance(special, dict) and special.get("type") == "tectech.recipe.EyeOfHarmonyRecipe"):
         return "tectech.recipe.EyeOfHarmonyRecipe"
     metadata = conditions.get("native_metadata")
-    if (provenance.get("owner") == "GTRecipe" and provenance.get("map") == "gt.recipe.spaceMining"
-            and isinstance(metadata, dict) and any(isinstance(value, dict)
-                and value.get("type") == "gtnhintergalactic.recipe.SpaceMiningData" for value in metadata.values())):
-        return "gtnhintergalactic.recipe.SpaceMiningData"
+    map_name = provenance.get("map")
+    if provenance.get("owner") != "GTRecipe" or not isinstance(map_name, str):
+        return None
+    model = _GT_METADATA_MODELS.get(map_name)
+    if model and isinstance(metadata, dict) and any(
+            isinstance(value, dict) and value.get("type") == model for value in metadata.values()):
+        return model
     return None
 
 
@@ -114,6 +123,11 @@ def native_projection_issue(process):
         return {"status": "unsupported_accounting", "native_model": model,
                 "reason": "Eye of Harmony custom-machine projection has unresolved execution quantities, yield and voltage",
                 "voltage_unresolved": True}
+    if model == _GT_METADATA_MODELS["cropsnh.recipes.cropBreeder"]:
+        return {"status": "unsupported_accounting", "native_model": model,
+                "reason": "Crop Breeder display recipe. Parent stats determine seed NBT and fertilizer quantity. "
+                          "Catalyst use depends on the mutation check and success chance on machine tier.",
+                "voltage_unresolved": False}
     if model == "gtnhintergalactic.recipe.SpaceMiningData":
         return {"status": "unsupported_accounting", "native_model": model,
                 "reason": "Space Mining operation quantities are unmodeled. Captured output amounts and weights "
