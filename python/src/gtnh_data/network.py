@@ -329,7 +329,11 @@ def solve_network(variants, *, target_id, target_amount=1, allowed_feed_ids,
 
 def _run_solver(payload, remaining):
     """Validate the worker protocol and retain finished candidates on timeout."""
+    from .network_solver import check_zero_bound
+
     candidates, rejected = [], []
+    signatures = set()
+    last_solution = 0
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     worker = subprocess.Popen([sys.executable, "-m", "gtnh_data.network_solver"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=flags)
@@ -353,11 +357,15 @@ def _run_solver(payload, remaining):
             if kind == "summary":
                 if (type(message.get("solves")) is not int or message["solves"] != observed_solves
                         or observed_solves < 1
+                        or type(message.get("solution_count")) is not int
+                        or message["solution_count"] != len(candidates)
                         or type(message.get("complete")) is not bool
                         or not isinstance(message.get("limit_reasons"), list)
                         or any(not isinstance(reason, str) or not reason for reason in message["limit_reasons"])
                         or message["complete"] != (not message["limit_reasons"])):
                     raise ValueError("Invalid summary")
+                if message["complete"] and not candidates and not check_zero_bound(payload, message.get("zero_bound")):
+                    raise ValueError("Missing or invalid zero bound")
                 summary = message
                 continue
             solve = message.get("solve")
@@ -379,8 +387,17 @@ def _run_solver(payload, remaining):
                 continue
             if kind != "solution" or not isinstance(message.get("runs"), list):
                 raise ValueError("Unknown or malformed solver message")
-            runs = [Fraction(v) for v in message["runs"]]
+            if (solve == last_solution or len(candidates) >= payload["max_solutions"]
+                    or len(message["runs"]) != len(payload["costs"])
+                    or not all(isinstance(v, str) for v in message["runs"])
+                    or not isinstance(message.get("objective"), str)):
+                raise ValueError("Invalid solution data")
+            runs = tuple(Fraction(v) for v in message["runs"])
+            if runs in signatures:
+                raise ValueError("Duplicate solution")
             candidates.append((runs, Fraction(message["objective"])))
+            signatures.add(runs)
+            last_solution = solve
         except (json.JSONDecodeError, KeyError, TypeError, ValueError, ZeroDivisionError):
             rejected.append({"reason": "Malformed solver response"})
             protocol_error = True

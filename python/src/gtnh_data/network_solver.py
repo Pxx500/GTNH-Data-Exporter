@@ -97,15 +97,47 @@ def _fixed_consumption(rows, costs, target, amount, primary, excluded):
     return Fraction(optimum), [Fraction(x) for x in runs]
 
 
+def _balances(payload):
+    rows = [[(index, Fraction(value)) for index, value in row] for row in payload["constraints"]]
+    target = [Fraction(v) for v in payload["target"]]
+    primary = [Fraction(v) for v in payload["primary"]] if payload["primary"] is not None else None
+    return rows, target, primary
+
+
+def _primary_problem(rows, target, primary):
+    # Maximize net consumption with 0 <= output <= 1. A finite positive
+    # optimum reaches output 1 by scaling. A consuming ray at zero output
+    # can augment the existing cost witness.
+    return [*rows, [(i, -v) for i, v in enumerate(target) if v]], target, [-v for v in primary]
+
+
+def check_zero_bound(payload, proof):
+    """Check the worker's impossibility claim over every original column."""
+    if not isinstance(proof, dict) or not isinstance(proof.get("prices"), list):
+        return False
+    if not all(isinstance(v, str) for v in proof["prices"]):
+        return False
+    prices = [Fraction(v) for v in proof["prices"]]
+    rows, target, primary = _balances(payload)
+    if proof.get("mode") == "cost":
+        budget, objective = [Fraction(v) for v in payload["costs"]], target
+    elif proof.get("mode") == "primary" and primary is not None:
+        rows, budget, objective = _primary_problem(rows, target, primary)
+    else:
+        return False
+    # Zero executions are feasible for either homogeneous problem. Only a
+    # matching upper bound proves that no positive result can exist.
+    return _certified_output(rows, budget, objective, set(), [0] * len(target), prices) == 0
+
+
 def _solver_main(payload):
     def emit(message):
         print(json.dumps(message), flush=True)
 
     costs = [Fraction(v) for v in payload["costs"]]
-    rows = [[(index, Fraction(value)) for index, value in row] for row in payload["constraints"]]
-    target = [Fraction(v) for v in payload["target"]]
+    rows, target, primary = _balances(payload)
     amount = Fraction(payload["amount"])
-    primary = [Fraction(v) for v in payload["primary"]] if payload["primary"] is not None else None
+    zero_bound = None
     queue, queued, solutions = deque([(frozenset(), "cost")]), {(frozenset(), "cost")}, set()
     solves, limits = 0, set()
     while queue and solves < payload["max_solves"] and len(solutions) < payload["max_solutions"]:
@@ -130,11 +162,7 @@ def _solver_main(payload):
         else:
             budget, objective = costs, target
             if mode == "primary":
-                # Maximize net consumption with 0 <= output <= 1. A positive
-                # finite optimum must reach output 1 by scaling. A consuming
-                # ray at zero output can augment the existing cost witness.
-                constraints = [*rows, [(i, -v) for i, v in enumerate(target) if v]]
-                budget, objective = target, [-v for v in primary]
+                constraints, budget, objective = _primary_problem(rows, target, primary)
             candidate = _unit_optimum(constraints, budget, objective, excluded)
             if candidate is None:
                 if mode == "primary":
@@ -153,6 +181,8 @@ def _solver_main(payload):
         if valid and mode != "primary_unbounded":
             output = sum(a * x for a, x in zip(target, runs))
             if optimum == 0:
+                if not excluded:
+                    zero_bound = {"mode": mode, "prices": [str(v) for v in prices]}
                 if mode == "primary":
                     emit({"type": "primary_rejected", "solve": solves})
                 continue
@@ -187,7 +217,8 @@ def _solver_main(payload):
             emit({"type": "solution", "runs": [str(v) for v in runs], "objective": str(total_cost), "solve": solves})
     if queue:
         limits.add("solution_limit" if len(solutions) >= payload["max_solutions"] else "solve_limit")
-    emit({"type": "summary", "solves": solves, "limit_reasons": sorted(limits), "complete": not limits})
+    emit({"type": "summary", "solves": solves, "limit_reasons": sorted(limits), "complete": not limits,
+          "solution_count": len(solutions), "zero_bound": zero_bound})
 
 
 if __name__ == "__main__":

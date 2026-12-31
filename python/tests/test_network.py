@@ -283,9 +283,57 @@ class NetworkTests(unittest.TestCase):
         self.assertFalse(messages[-1]["complete"])
         self.assertIn("solver_invalid_candidate", messages[-1]["limit_reasons"])
 
+    def test_missing_or_false_worker_proof_cannot_rule_out_a_feasible_recipe(self):
+        record = variant("direct", [slot("feed", 1)], [("target", 1)], 1)
+        progress = {"type": "progress", "solve": 1}
+        summary = {"type": "summary", "solves": 1, "solution_count": 0, "complete": True, "limit_reasons": []}
+        # A summary alone says nothing about whether the target is reachable.
+        for change in ({}, {"solution_count": 1}, {"zero_bound": {"mode": "cost", "prices": ["0"]}},
+                       {"zero_bound": {"mode": "primary", "prices": ["0", "0"]}}):
+            with self.subTest(change=change), patch("gtnh_data.network.subprocess.Popen") as launch:
+                worker = launch.return_value
+                worker.communicate.return_value = (json.dumps(progress) + "\n" + json.dumps({**summary, **change}), "")
+                worker.returncode = 0
+                result = solve_network([record], target_id="target", allowed_feed_ids={"feed"}, primary_feed_id="feed")
+                self.assertEqual(result["status"], "incomplete")
+                self.assertIn("solver_invalid_response", result["search"]["limit_reasons"])
+
+    def test_missing_or_duplicate_solution_keeps_only_the_verified_witness(self):
+        records = [variant(pid, [slot("feed", 1)], [("target", 1)], 1) for pid in ("a", "b")]
+        first = {"type": "progress", "solve": 1}
+        second = {"type": "progress", "solve": 2}
+        solution = {"type": "solution", "solve": 1, "runs": ["1", "0"], "objective": "1"}
+        for label, extra, count in (("duplicate", [solution], 1),
+                                    ("repeated in next solve", [second, dict(solution, solve=2)], 2),
+                                    ("lost second solution", [second], 2)):
+            with self.subTest(label=label), patch("gtnh_data.network.subprocess.Popen") as launch:
+                summary = {"type": "summary", "solves": count, "solution_count": count,
+                           "complete": True, "limit_reasons": []}
+                messages = [first, solution, *extra, summary]
+                worker = launch.return_value
+                worker.communicate.return_value = ("\n".join(map(json.dumps, messages)), "")
+                worker.returncode = 0
+                result = solve_network(records, target_id="target", allowed_feed_ids={"feed"})
+                self.assertEqual(len(result["solutions"]), 1)
+                self.assertTrue(result["solutions"][0]["witness_verified"])
+                self.assertFalse(result["search"]["complete"])
+                self.assertIn("solver_invalid_response", result["search"]["limit_reasons"])
+
+    def test_closed_exchange_cannot_supply_a_net_withdrawal(self):
+        records = [variant("fill", [slot("empty", 2)], [("filled", 3)], 1),
+                   variant("drain", [slot("filled", 3)], [("empty", 2)], 1),
+                   variant("finish", [slot("empty", 1)], [("target", 1)], 1)]
+        result = solve_network(records, target_id="target", allowed_feed_ids=[])
+        self.assertEqual(result["status"], "infeasible")
+        self.assertTrue(result["search"]["complete"])
+        self.assertGreater(result["search"]["solves"], 0)
+
     def test_worker_failure_and_malformed_protocol_cannot_claim_completion(self):
         record = variant("valid", [slot("feed", 1)], [("target", 1)], 1)
-        good = '{"type":"progress","solve":1}\n{"type":"summary","solves":1,"complete":true,"limit_reasons":[]}\n'
+        good = ('{"type":"progress","solve":1}\n'
+                '{"type":"progress","solve":2}\n'
+                '{"type":"summary","solves":2,"solution_count":0,"complete":true,"limit_reasons":[],'
+                '"zero_bound":{"mode":"primary","prices":["0","0"]}}\n')
         cases = [(good, 1), (good + 'broken\n', 0), ('{}\n' + good, 0),
                  ('{"type":"summary","solves":0,"complete":true,"limit_reasons":[]}\n', 0)]
         for stdout, returncode in cases:
@@ -293,7 +341,8 @@ class NetworkTests(unittest.TestCase):
                 worker = launch.return_value
                 worker.communicate.return_value = (stdout, "")
                 worker.returncode = returncode
-                result = solve_network([record], target_id="target", allowed_feed_ids={"feed"})
+                result = solve_network([record], target_id="target", allowed_feed_ids={"feed", "other"},
+                                       primary_feed_id="other")
                 self.assertEqual(result["status"], "incomplete", result)
                 self.assertFalse(result["search"]["complete"])
 
@@ -306,7 +355,7 @@ class NetworkTests(unittest.TestCase):
                   '{"type":"solution","solve":1,"runs":["1","0"],"objective":"1"}\n'
                   '{"type":"progress","solve":2}\n'
                   '{"type":"solution","solve":2,"runs":["0","1"],"objective":"1"}\n'
-                  '{"type":"summary","solves":2,"complete":true,"limit_reasons":[]}\n')
+                  '{"type":"summary","solves":2,"solution_count":2,"complete":true,"limit_reasons":[]}\n')
         with patch("gtnh_data.network.subprocess.Popen") as launch:
             worker = launch.return_value
             worker.communicate.return_value = (stdout, "")
